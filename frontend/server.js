@@ -1,6 +1,7 @@
 const path = require("path");
 const fs = require("fs");
 const fsp = fs.promises;
+const https = require("https");
 const express = require("express");
 const archiver = require("archiver");
 const { execFile } = require("child_process");
@@ -8,7 +9,10 @@ const { execFile } = require("child_process");
 const app = express();
 app.use(express.json());
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT || 3000);
+const USE_HTTPS = (process.env.HTTPS || "true").toLowerCase() !== "false";
+const CERT_KEY_PATH = process.env.CERT_KEY_PATH || path.join(process.cwd(), "certs", "privkey.pem");
+const CERT_PATH = process.env.CERT_PATH || path.join(process.cwd(), "certs", "fullchain.pem");
 const DEFAULT_PROFILE = "realistic";
 const DEFAULT_POLICY = "prequal";
 const REPO_DIR = path.join(process.cwd(), "19b");
@@ -86,9 +90,9 @@ async function runBenchmark({ policy, profile, commitTag }) {
   }
 
   const args = ["bench/run.py", "--policy", policy, "--profile", profile];
-  logWithTimestamp(`Executing benchmark script in ${REPO_DIR}: python ${args.join(" ")}`);
+  logWithTimestamp(`Executing benchmark script in ${REPO_DIR}: python3 ${args.join(" ")}`);
   try {
-    await execFileAsync("python", args, { cwd: REPO_DIR });
+    await execFileAsync("python3", args, { cwd: REPO_DIR });
   } catch (error) {
     logWithTimestamp("Benchmark script failed; continuing to stream latest results.");
     if (error.stderr) {
@@ -211,6 +215,17 @@ app.post(
   })
 );
 
-app.listen(PORT, () => {
-  logWithTimestamp(`Bench runner listening on port ${PORT}`);
+const server = USE_HTTPS
+  ? https.createServer(
+      {
+        key: fs.readFileSync(CERT_KEY_PATH),
+        cert: fs.readFileSync(CERT_PATH),
+      },
+      app
+    )
+  : app;
+
+server.listen(PORT, () => {
+  const protocol = USE_HTTPS ? "https" : "http";
+  logWithTimestamp(`Bench runner listening on ${protocol}://localhost:${PORT}`);
 });

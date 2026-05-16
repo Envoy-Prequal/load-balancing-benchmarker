@@ -1,0 +1,14 @@
+services:
+  bench-runner:
+    build: .
+    command: ["node", "server.js"]
+    environment:
+      PORT: "8443"
+      HTTPS: "true"
+      CERT_KEY_PATH: "/app/certs/privkey.pem"
+      CERT_PATH: "/app/certs/fullchain.pem"
+    ports:
+      - "8443:3000"
+    volumes:
+      - ./19b:/app/19b
+      - ./certs:/app/certs:ro
