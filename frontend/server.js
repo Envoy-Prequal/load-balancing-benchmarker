@@ -15,6 +15,10 @@ const REPO_DIR = path.join(process.cwd(), "19b");
 const BENCH_DIR = path.join(REPO_DIR, "bench");
 const RESULTS_DIR = path.join(BENCH_DIR, "results");
 
+function logWithTimestamp(...args) {
+  console.log(new Date().toISOString(), ...args);
+}
+
 class RequestQueue {
   constructor() {
     this.tail = Promise.resolve();
@@ -62,19 +66,19 @@ async function checkoutCommit(commitTag, profile) {
   }
 
   if (commitTag) {
-    await execFileAsync("git", ["-C", REPO_DIR, "checkout", commitTag], { cwd: process.cwd() });
+    await execFileAsync("git", ["checkout", commitTag], { cwd: REPO_DIR });
     return;
   }
 
-  await execFileAsync("git", ["-C", REPO_DIR, "checkout", "main"], { cwd: process.cwd() });
-  await execFileAsync("git", ["-C", REPO_DIR, "pull", "origin", "main"], { cwd: process.cwd() });
+  await execFileAsync("git", ["checkout", "main"], { cwd: REPO_DIR });
+  await execFileAsync("git", ["pull", "origin", "main"], { cwd: REPO_DIR });
 }
 
 async function runBenchmark({ policy, profile, commitTag }) {
-  console.log(`Running benchmark with policy=${policy}, profile=${profile}, commitTag=${commitTag}`);
-  console.log("Ensuring repo is ready...");
+  logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitTag=${commitTag}`);
+  logWithTimestamp("Ensuring repo is ready...");
   await ensureRepo();
-  console.log("Checking out commit...");
+  logWithTimestamp("Checking out commit...");
   await checkoutCommit(commitTag, profile);
 
   if (!fs.existsSync(BENCH_DIR)) {
@@ -82,8 +86,15 @@ async function runBenchmark({ policy, profile, commitTag }) {
   }
 
   const args = ["bench/run.py", "--policy", policy, "--profile", profile];
-  // await execFileAsync("python", args, { cwd: REPO_DIR });
-  console.log(`Skipping benchmark run for fast testing: python ${args.join(" ")}`);
+  logWithTimestamp(`Executing benchmark script in ${REPO_DIR}: python ${args.join(" ")}`);
+  try {
+    await execFileAsync("python", args, { cwd: REPO_DIR });
+  } catch (error) {
+    logWithTimestamp("Benchmark script failed; continuing to stream latest results.");
+    if (error.stderr) {
+      logWithTimestamp(error.stderr.trim());
+    }
+  }
 }
 
 async function getLatestResultPath() {
@@ -130,6 +141,7 @@ function streamZipFromPath(res, zipName, targetPath) {
 }
 
 function streamZipOfResults(res) {
+  logWithTimestamp("Streaming zip of all results");
   if (!fs.existsSync(RESULTS_DIR)) {
     res.status(404).json({ error: "bench/results not found" });
     return;
@@ -163,15 +175,18 @@ function wrapQueued(handler) {
 app.get(
   "/results",
   wrapQueued(async (req, res) => {
-    console.log("/results")
     streamZipOfResults(res);
   })
 );
 
+app.get("/ping", (req, res) => {
+  logWithTimestamp("Received ping");
+  res.json({ ok: true });
+});
+
 app.post(
   "/bench",
   wrapQueued(async (req, res) => {
-    console.log("/bench")
     const policy = req.body?.policy || DEFAULT_POLICY;
     const profile = req.body?.profile || DEFAULT_PROFILE;
     const commitTag = req.body?.commitTag || null;
@@ -183,6 +198,7 @@ app.post(
 
     await runBenchmark({ policy, profile, commitTag });
 
+    logWithTimestamp("Fetching latest result path...");
     const latestPath = await getLatestResultPath();
     if (!latestPath) {
       res.status(404).json({ error: "No benchmark results found" });
@@ -190,10 +206,11 @@ app.post(
     }
 
     const zipName = `latest-bench-${path.basename(latestPath)}.zip`;
+    logWithTimestamp(`Streaming latest benchmark result from ${latestPath} as ${zipName}`);
     streamZipFromPath(res, zipName, latestPath);
   })
 );
 
 app.listen(PORT, () => {
-  console.log(`Bench runner listening on port ${PORT}`);
+  logWithTimestamp(`Bench runner listening on port ${PORT}`);
 });
