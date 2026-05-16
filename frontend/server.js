@@ -9,7 +9,7 @@ const { execFile } = require("child_process");
 const app = express();
 app.use(express.json());
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.PORT || 8443);
 const USE_HTTPS = (process.env.HTTPS || "true").toLowerCase() !== "false";
 const CERT_KEY_PATH = process.env.CERT_KEY_PATH || path.join(process.cwd(), "certs", "privkey.pem");
 const CERT_PATH = process.env.CERT_PATH || path.join(process.cwd(), "certs", "fullchain.pem");
@@ -90,15 +90,46 @@ async function runBenchmark({ policy, profile, commitTag }) {
   }
 
   const args = ["bench/run.py", "--policy", policy, "--profile", profile];
-  logWithTimestamp(`Executing benchmark script in ${REPO_DIR}: python3 ${args.join(" ")}`);
+  logWithTimestamp(`Executing benchmark script in ${REPO_DIR}: python ${args.join(" ")}`);
   try {
-    await execFileAsync("python3", args, { cwd: REPO_DIR });
+    await execFileAsync("python", args, { cwd: REPO_DIR });
   } catch (error) {
     logWithTimestamp("Benchmark script failed; continuing to stream latest results.");
     if (error.stderr) {
       logWithTimestamp(error.stderr.trim());
     }
   }
+}
+
+async function resolveCommitHash(commitTag) {
+  const rev = commitTag ? commitTag : "HEAD";
+  const { stdout } = await execFileAsync("git", ["rev-parse", "--short=8", rev], { cwd: REPO_DIR });
+  return stdout.trim();
+}
+
+async function renamePrequalResults(latestPath, commitHash) {
+  const stat = fs.statSync(latestPath);
+  if (!stat.isDirectory()) {
+    return latestPath;
+  }
+
+  const parentDir = path.dirname(latestPath);
+  const currentName = path.basename(latestPath);
+  const baseName = `prequal-${commitHash}-${currentName.substring(8)}`;
+  let targetPath = path.join(parentDir, baseName);
+
+  if (targetPath === latestPath) {
+    return latestPath;
+  }
+
+  if (fs.existsSync(targetPath)) {
+    const suffix = new Date().toISOString().replace(/[:.]/g, "");
+    targetPath = path.join(parentDir, `${baseName}-${suffix}`);
+  }
+
+  await fsp.rename(latestPath, targetPath);
+  logWithTimestamp(`Renamed results folder to ${path.basename(targetPath)}`);
+  return targetPath;
 }
 
 async function getLatestResultPath() {
@@ -203,10 +234,15 @@ app.post(
     await runBenchmark({ policy, profile, commitTag });
 
     logWithTimestamp("Fetching latest result path...");
-    const latestPath = await getLatestResultPath();
+    let latestPath = await getLatestResultPath();
     if (!latestPath) {
       res.status(404).json({ error: "No benchmark results found" });
       return;
+    }
+
+    if (policy === "prequal") {
+      const commitHash = await resolveCommitHash(commitTag);
+      latestPath = await renamePrequalResults(latestPath, commitHash);
     }
 
     const zipName = `latest-bench-${path.basename(latestPath)}.zip`;
