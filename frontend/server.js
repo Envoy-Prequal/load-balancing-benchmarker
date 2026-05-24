@@ -135,8 +135,9 @@ async function renamePrequalResults(latestPath) {
 async function getLatestResultPath(benchmarkOutput) {
   const matchLine = benchmarkOutput
     ?.split(/\r?\n/)
-    .findLast((line) => line.includes("results in "));
-  return matchLine?.split("results in ")[1].trim();
+    .findLast((line) => line.includes("results in ") || line.includes("Errored, find error log in "));
+  return matchLine?.split("results in ")[1]?.trim() ||
+    matchLine?.split("Errored, find error log in ")[1]?.trim();
 }
 
 function streamPathAsZip(res, targetPath) {
@@ -168,12 +169,157 @@ app.get("/ping", (req, res) => {
   res.json({ ok: true });
 });
 
+app.get("/", (req, res) => {
+  res.redirect(302, "/bench");
+});
+
 app.get(
   "/results",
   wrapQueued(async (req, res) => {
     streamPathAsZip(res, RESULTS_DIR);
   })
 );
+
+app.get("/bench", (req, res) => {
+  res
+    .status(200)
+    .type("html")
+    .send(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Bench Runner</title>
+    <style>
+      :root {
+        color-scheme: light;
+      }
+      body {
+        font-family: Arial, sans-serif;
+        margin: 24px;
+        max-width: 720px;
+      }
+      h1 {
+        font-size: 20px;
+        margin-bottom: 12px;
+      }
+      .field {
+        margin: 12px 0;
+      }
+      label {
+        display: block;
+        font-weight: 600;
+        margin-bottom: 6px;
+      }
+      input {
+        width: 100%;
+        padding: 8px 10px;
+        font-size: 14px;
+      }
+      .row {
+        display: flex;
+        gap: 12px;
+      }
+      .row .field {
+        flex: 1;
+      }
+      button {
+        padding: 10px 14px;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      #status {
+        margin-top: 12px;
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Bench Runner</h1>
+    <form id="bench-form">
+      <div class="row">
+        <div class="field">
+          <label for="policy">Policy</label>
+          <input id="policy" name="policy" value="${DEFAULT_POLICY}" />
+        </div>
+        <div class="field">
+          <label for="profile">Profile</label>
+          <input id="profile" name="profile" value="${DEFAULT_PROFILE}" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="commitSha">Commit SHA (optional)</label>
+        <input id="commitSha" name="commitSha" placeholder="e.g. c736cae1ef4e98df..." />
+      </div>
+      <div class="field">
+        <label for="branch">Branch (used when commit SHA is empty)</label>
+        <input id="branch" name="branch" value="${DEFAULT_BRANCH}" />
+      </div>
+      <div class="row">
+        <button type="submit">Run Benchmark</button>
+        <button type="button" id="download-results">Download All Results</button>
+      </div>
+    </form>
+    <div id="status"></div>
+    <script>
+      const form = document.getElementById("bench-form");
+      const downloadResults = document.getElementById("download-results");
+      const status = document.getElementById("status");
+
+      function setStatus(message) {
+        status.textContent = message;
+      }
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        setStatus("Starting benchmark...");
+
+        const payload = {
+          policy: document.getElementById("policy").value.trim(),
+          profile: document.getElementById("profile").value.trim(),
+          commitSha: document.getElementById("commitSha").value.trim() || null,
+          branch: document.getElementById("branch").value.trim(),
+        };
+
+        try {
+          const response = await fetch("/bench", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(payload),
+          });
+
+          if (!response.ok) {
+            const errorBody = await response.text();
+            setStatus(\`Request failed: \${response.status} \${response.statusText}. \${errorBody}\`);
+            return;
+          }
+
+          const blob = await response.blob();
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement("a");
+          const disposition = response.headers.get("content-disposition") || "results.zip";
+          const match = disposition.match(/filename=\"?([^\";]+)\"?/);
+          link.href = url;
+          link.download = match ? match[1] : "results.zip";
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          URL.revokeObjectURL(url);
+          setStatus("Benchmark complete. Download started.");
+        } catch (error) {
+          setStatus(\`Request failed: \${error.message}\`);
+        }
+      });
+
+      downloadResults.addEventListener("click", () => {
+        window.location.href = "/results";
+      });
+    </script>
+  </body>
+</html>`);
+});
 
 app.post(
   "/bench",
