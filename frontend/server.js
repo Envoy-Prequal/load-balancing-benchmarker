@@ -115,6 +115,14 @@ async function runBenchmark({ policy, profile, commitSha, branch }) {
   }
 }
 
+async function runComparisonTable() {
+  logWithTimestamp("Running comparison table...");
+  const { stdout } = await execFileAsync("python", ["bench/compare.py"], {
+    cwd: REPO_DIR,
+  });
+  return stdout;
+}
+
 async function getCurrentCommitSha(length = 8) {
   const { stdout } = await execFileAsync("git", ["rev-parse", `--short=${length}`, "HEAD"], { cwd: REPO_DIR });
   return stdout.trim();
@@ -169,10 +177,6 @@ app.get("/ping", (req, res) => {
   res.json({ ok: true });
 });
 
-app.get("/", (req, res) => {
-  res.redirect(302, "/bench");
-});
-
 app.get(
   "/results",
   wrapQueued(async (req, res) => {
@@ -180,7 +184,15 @@ app.get(
   })
 );
 
-app.get("/bench", (req, res) => {
+app.get(
+  "/table",
+  wrapQueued(async (req, res) => {
+    const table = await runComparisonTable();
+    res.type("text/plain").send(table);
+  })
+);
+
+app.get("/", (req, res) => {
   res
     .status(200)
     .type("html")
@@ -258,16 +270,24 @@ app.get("/bench", (req, res) => {
       <div class="row">
         <button type="submit">Run Benchmark</button>
         <button type="button" id="download-results">Download All Results</button>
+        <button type="button" id="show-table">Show Results Table</button>
       </div>
     </form>
     <div id="status"></div>
+    <pre id="table-output"></pre>
     <script>
       const form = document.getElementById("bench-form");
       const downloadResults = document.getElementById("download-results");
+      const showTable = document.getElementById("show-table");
       const status = document.getElementById("status");
+      const tableOutput = document.getElementById("table-output");
 
       function setStatus(message) {
         status.textContent = message;
+      }
+
+      function setTable(text) {
+        tableOutput.textContent = text;
       }
 
       form.addEventListener("submit", async (event) => {
@@ -315,6 +335,26 @@ app.get("/bench", (req, res) => {
 
       downloadResults.addEventListener("click", () => {
         window.location.href = "/results";
+      });
+
+      showTable.addEventListener("click", async () => {
+        setStatus("Loading table...");
+        setTable("");
+
+        try {
+          const response = await fetch("/table");
+          if (!response.ok) {
+            const errorBody = await response.text();
+            setStatus(\`Request failed: \${response.status} \${response.statusText}. \${errorBody}\`);
+            return;
+          }
+
+          const text = await response.text();
+          setTable(text || "(no results)");
+          setStatus("Table loaded.");
+        } catch (error) {
+          setStatus(\`Request failed: \${error.message}\`);
+        }
       });
     </script>
   </body>
