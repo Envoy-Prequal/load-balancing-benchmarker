@@ -1,6 +1,5 @@
 const path = require("path");
 const fs = require("fs");
-const fsp = fs.promises;
 const https = require("https");
 const express = require("express");
 const archiver = require("archiver");
@@ -13,15 +12,14 @@ const PORT = Number(process.env.PORT || 8443);
 const USE_HTTPS = (process.env.HTTPS || "true").toLowerCase() !== "false";
 const CERT_KEY_PATH = process.env.CERT_KEY_PATH || path.join(process.cwd(), "certs", "privkey.pem");
 const CERT_PATH = process.env.CERT_PATH || path.join(process.cwd(), "certs", "fullchain.pem");
+
 const DEFAULT_PROFILE = "realistic";
 const DEFAULT_POLICY = "prequal";
+const DEFAULT_BRANCH = "main";
+
 const REPO_DIR = path.join(process.cwd(), "19b");
 const BENCH_DIR = path.join(REPO_DIR, "bench");
 const RESULTS_DIR = path.join(BENCH_DIR, "results");
-
-function logWithTimestamp(...args) {
-  console.log(new Date().toISOString(), ...args);
-}
 
 class RequestQueue {
   constructor() {
@@ -35,7 +33,24 @@ class RequestQueue {
   }
 }
 
-const queue = new RequestQueue();
+const requestQueue = new RequestQueue();
+
+function wrapQueued(handler) {
+  return (req, res) => {
+    requestQueue.enqueue(async () => {
+      try {
+        await handler(req, res);
+      } catch (error) {
+        logWithTimestamp("Request failed", error);
+        res.status(500).json({ error: error.message, stderr: error.stderr });
+      }
+    });
+  };
+}
+
+function logWithTimestamp(...args) {
+  console.log(new Date().toISOString(), ...args);
+}
 
 function execFileAsync(command, args, options) {
   return new Promise((resolve, reject) => {
@@ -64,97 +79,70 @@ async function ensureRepo() {
   await execFileAsync("git", ["fetch", "--tags", "origin"], { cwd: REPO_DIR });
 }
 
-async function checkoutCommit(commitTag, profile) {
-  if (profile !== DEFAULT_PROFILE) {
+async function gitCheckout(commitSha, branch = DEFAULT_BRANCH) {
+  ensureRepo();
+
+  // Clean up local history
+  await execFileAsync("git", ["fetch", "origin", "--prune"], { cwd: REPO_DIR });
+  
+  if (commitSha) {
+    // Fetch commit if it's not already present, then check it out in detached HEAD state
+    await execFileAsync("git", ["fetch", "origin", commitSha], { cwd: REPO_DIR });
+    await execFileAsync("git", ["switch", "--detach", commitSha], { cwd: REPO_DIR });
     return;
   }
 
-  if (commitTag) {
-    await execFileAsync("git", ["checkout", commitTag], { cwd: REPO_DIR });
-    return;
-  }
-
-  await execFileAsync("git", ["checkout", "main"], { cwd: REPO_DIR });
-  await execFileAsync("git", ["pull", "origin", "main"], { cwd: REPO_DIR });
+  await execFileAsync("git", ["checkout", "-B", branch, `origin/${branch}`], { cwd: REPO_DIR });
 }
 
-async function runBenchmark({ policy, profile, commitTag }) {
-  logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitTag=${commitTag}`);
-  logWithTimestamp("Ensuring repo is ready...");
-  await ensureRepo();
+async function runBenchmark({ policy, profile, commitSha, branch }) {
+  logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}`);
   logWithTimestamp("Checking out commit...");
-  await checkoutCommit(commitTag, profile);
+  await gitCheckout(commitSha, branch);
 
-  if (!fs.existsSync(BENCH_DIR)) {
-    throw new Error(`Bench directory not found at ${BENCH_DIR}`);
-  }
-
-  const args = ["bench/run.py", "--policy", policy, "--profile", profile];
-  logWithTimestamp(`Executing benchmark script in ${REPO_DIR}: python ${args.join(" ")}`);
+  logWithTimestamp("Running benchmark...");
   try {
-    await execFileAsync("python", args, { cwd: REPO_DIR });
+    const { stdout } = await execFileAsync("python", ["bench/run.py", "--policy", policy, "--profile", profile], {
+      cwd: REPO_DIR,
+    });
+    return stdout;
   } catch (error) {
     logWithTimestamp("Benchmark script failed; continuing to stream latest results.");
     if (error.stderr) {
       logWithTimestamp(error.stderr.trim());
     }
+    return error.stdout || "";
   }
 }
 
-async function resolveCommitHash(commitTag) {
-  const rev = commitTag ? commitTag : "HEAD";
-  const { stdout } = await execFileAsync("git", ["rev-parse", "--short=8", rev], { cwd: REPO_DIR });
+async function getCurrentCommitSha(length = 8) {
+  const { stdout } = await execFileAsync("git", ["rev-parse", `--short=${length}`, "HEAD"], { cwd: REPO_DIR });
   return stdout.trim();
 }
 
-async function renamePrequalResults(latestPath, commitHash) {
-  const stat = fs.statSync(latestPath);
-  if (!stat.isDirectory()) {
-    return latestPath;
-  }
+async function renamePrequalResults(latestPath) {
+  const commitSha = await getCurrentCommitSha();
 
   const parentDir = path.dirname(latestPath);
   const currentName = path.basename(latestPath);
-  const baseName = `prequal-${commitHash}-${currentName.substring(8)}`;
+  const baseName = `prequal-${commitSha}-${currentName.substring(8)}`;
   let targetPath = path.join(parentDir, baseName);
 
-  if (targetPath === latestPath) {
-    return latestPath;
-  }
-
-  if (fs.existsSync(targetPath)) {
-    const suffix = new Date().toISOString().replace(/[:.]/g, "");
-    targetPath = path.join(parentDir, `${baseName}-${suffix}`);
-  }
-
-  await fsp.rename(latestPath, targetPath);
-  logWithTimestamp(`Renamed results folder to ${path.basename(targetPath)}`);
+  fs.renameSync(latestPath, targetPath);
   return targetPath;
 }
 
-async function getLatestResultPath() {
-  if (!fs.existsSync(RESULTS_DIR)) {
-    return null;
-  }
-
-  const entries = await fsp.readdir(RESULTS_DIR, { withFileTypes: true });
-  if (entries.length === 0) {
-    return null;
-  }
-
-  const stats = await Promise.all(
-    entries.map(async (entry) => {
-      const entryPath = path.join(RESULTS_DIR, entry.name);
-      const stat = await fsp.stat(entryPath);
-      return { entry, entryPath, mtimeMs: stat.mtimeMs };
-    })
-  );
-
-  stats.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return stats[0].entryPath;
+async function getLatestResultPath(benchmarkOutput) {
+  const matchLine = benchmarkOutput
+    ?.split(/\r?\n/)
+    .findLast((line) => line.includes("results in "));
+  return matchLine?.split("results in ")[1].trim();
 }
 
-function streamZipFromPath(res, zipName, targetPath) {
+function streamPathAsZip(res, targetPath) {
+  logWithTimestamp(`Streaming result from ${targetPath}...`);
+
+  const zipName = `${path.basename(targetPath)}.zip`;
   res.setHeader("Content-Type", "application/zip");
   res.setHeader("Content-Disposition", `attachment; filename=\"${zipName}\"`);
 
@@ -175,79 +163,40 @@ function streamZipFromPath(res, zipName, targetPath) {
   archive.finalize();
 }
 
-function streamZipOfResults(res) {
-  logWithTimestamp("Streaming zip of all results");
-  if (!fs.existsSync(RESULTS_DIR)) {
-    res.status(404).json({ error: "bench/results not found" });
-    return;
-  }
-
-  res.setHeader("Content-Type", "application/zip");
-  res.setHeader("Content-Disposition", "attachment; filename=\"bench-results.zip\"");
-
-  const archive = archiver("zip", { zlib: { level: 9 } });
-  archive.on("error", (err) => {
-    res.status(500).json({ error: err.message });
-  });
-
-  archive.pipe(res);
-  archive.directory(RESULTS_DIR, "results");
-  archive.finalize();
-}
-
-function wrapQueued(handler) {
-  return (req, res) => {
-    queue.enqueue(async () => {
-      try {
-        await handler(req, res);
-      } catch (error) {
-        res.status(500).json({ error: error.message, stderr: error.stderr });
-      }
-    });
-  };
-}
-
-app.get(
-  "/results",
-  wrapQueued(async (req, res) => {
-    streamZipOfResults(res);
-  })
-);
-
 app.get("/ping", (req, res) => {
   logWithTimestamp("Received ping");
   res.json({ ok: true });
 });
+
+app.get(
+  "/results",
+  wrapQueued(async (req, res) => {
+    streamPathAsZip(res, RESULTS_DIR);
+  })
+);
 
 app.post(
   "/bench",
   wrapQueued(async (req, res) => {
     const policy = req.body?.policy || DEFAULT_POLICY;
     const profile = req.body?.profile || DEFAULT_PROFILE;
-    const commitTag = req.body?.commitTag || null;
+    const commitSha = req.body?.commitSha || null;
+    const branch = req.body?.branch || DEFAULT_BRANCH;
 
-    if (profile !== DEFAULT_PROFILE && commitTag) {
-      res.status(400).json({ error: "commitTag is only valid with the default profile" });
-      return;
-    }
+    const benchmarkOutput = await runBenchmark({ policy, profile, commitSha, branch });
 
-    await runBenchmark({ policy, profile, commitTag });
-
-    logWithTimestamp("Fetching latest result path...");
-    let latestPath = await getLatestResultPath();
+    let latestPath = await getLatestResultPath(benchmarkOutput);
     if (!latestPath) {
       res.status(404).json({ error: "No benchmark results found" });
       return;
     }
-
+    
     if (policy === "prequal") {
-      const commitHash = await resolveCommitHash(commitTag);
-      latestPath = await renamePrequalResults(latestPath, commitHash);
+      logWithTimestamp("Renaming prequal results to include commit sha...");
+      latestPath = await renamePrequalResults(latestPath);
     }
-
-    const zipName = `latest-bench-${path.basename(latestPath)}.zip`;
-    logWithTimestamp(`Streaming latest benchmark result from ${latestPath} as ${zipName}`);
-    streamZipFromPath(res, zipName, latestPath);
+    
+    streamPathAsZip(res, latestPath);
   })
 );
 

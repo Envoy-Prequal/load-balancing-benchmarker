@@ -8,9 +8,7 @@ Small workspace for running and collecting load-balancing benchmarks.
 
 ## Quick Start
 
-Replace the example Git URL with your repository URL.
-
-1. `git clone git@gitlab.example.org:team/benchmarking.git`
+1. `git clone https://github.com/Envoy-Prequal/envoy-prequal.git 19b`
 2. `npm install`
 3. `node server.js`
 
