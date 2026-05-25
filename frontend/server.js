@@ -20,6 +20,7 @@ const DEFAULT_BRANCH = "main";
 const REPO_DIR = path.join(process.cwd(), "19b");
 const BENCH_DIR = path.join(REPO_DIR, "bench");
 const RESULTS_DIR = path.join(BENCH_DIR, "results");
+const README_PATH = path.join(process.cwd(), "README.md");
 
 class RequestQueue {
   constructor() {
@@ -191,6 +192,16 @@ app.get(
     res.type("text/plain").send(table);
   })
 );
+
+app.get("/readme", (req, res) => {
+  try {
+    const contents = fs.readFileSync(README_PATH, "utf-8");
+    res.type("text/markdown").send(contents);
+  } catch (error) {
+    logWithTimestamp("Failed to read README", error);
+    res.status(500).json({ error: "Failed to read README" });
+  }
+});
 
 app.get("/", (req, res) => {
   res

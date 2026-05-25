@@ -29,3 +29,4 @@ Small server to run benchmarks on a device remotely for consistent benches. Uses
 		- Response is a streamed zip of the latest results directory; `404` if no results are found.
 - `GET /results`: streams a zip of the full `bench/results` directory.
 - `GET /table`: runs `python bench/compare.py` and returns a plain-text comparison table.
+- `GET /readme`: returns the workspace `README.md` as `text/markdown`.
