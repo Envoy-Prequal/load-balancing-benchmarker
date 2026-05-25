@@ -1,9 +1,9 @@
 # Bench Runner
 
-Small workspace for running and collecting load-balancing benchmarks.
+Small server to run benchmarks on a device remotely for consistent benches. Uses git to navigate repo and then runs bench in the specified state using `python bench/run.py` from within the repo.
 
-- Main bench assets and tooling live under `19b/`.
-- Root `server.js` is a simple entry point for local experimentation.
+- Main bench assets and tooling live under `19b/`, this is just the repo itself.
+- Root `server.js` is a simple entry point for running the benchmarks remotely.
 
 
 ## Quick Start
@@ -12,10 +12,20 @@ Small workspace for running and collecting load-balancing benchmarks.
 2. `npm install`
 3. `node server.js`
 
-See `19b/README.md` for detailed benchmark instructions.
-
 ## Endpoints
 
+- `GET /`: simple HTML UI to submit `/bench`, download `/results`, and view `/table`.
 - `GET /ping`: health check, returns `{ ok: true }`.
-- `POST /bench`: run a benchmark and return a zip of the latest result. JSON body supports `policy` (default `prequal`), `profile` (default `realistic`), and `commitTag` (only valid with the default profile).
-- `GET /results`: download a zip of all benchmark results.
+- `POST /bench`: runs a benchmark and returns a zip of the latest result directory.
+	- JSON body:
+		- `policy` (string, default `prequal`) -> forwarded as `--policy` to `python bench/run.py`.
+		- `profile` (string, default `realistic`) -> forwarded as `--profile` to `python bench/run.py`.
+		- `commitSha` (string | null) -> if provided, server fetches and checks out that commit in detached HEAD.
+		- `branch` (string, default `main`) -> used when `commitSha` is empty; server checks out latest commit on `origin/<branch>`.
+	- Handling details:
+		- Requests are serialized through a queue so only one benchmark runs at a time.
+		- Server runs `git fetch --tags origin` once per request and prunes local history before checkout.
+		- If `policy === "prequal"`, the latest results directory is renamed to include the current commit SHA.
+		- Response is a streamed zip of the latest results directory; `404` if no results are found.
+- `GET /results`: streams a zip of the full `bench/results` directory.
+- `GET /table`: runs `python bench/compare.py` and returns a plain-text comparison table.
