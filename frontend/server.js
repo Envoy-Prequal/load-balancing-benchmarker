@@ -81,7 +81,7 @@ async function ensureRepo() {
 }
 
 async function gitCheckout(commitSha, branch = DEFAULT_BRANCH) {
-  ensureRepo();
+  await ensureRepo();
 
   // Clean up local history
   await execFileAsync("git", ["fetch", "origin", "--prune"], { cwd: REPO_DIR });
