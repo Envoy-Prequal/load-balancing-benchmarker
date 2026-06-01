@@ -85,7 +85,7 @@ async function gitCheckout(commitSha, branch = DEFAULT_BRANCH) {
 
   // Clean up local history
   await execFileAsync("git", ["fetch", "origin", "--prune"], { cwd: REPO_DIR });
-  
+
   if (commitSha) {
     // Fetch commit if it's not already present, then check it out in detached HEAD state
     await execFileAsync("git", ["fetch", "origin", commitSha], { cwd: REPO_DIR });
@@ -103,9 +103,10 @@ async function runBenchmark({ policy, profile, commitSha, branch }) {
 
   logWithTimestamp("Running benchmark...");
   try {
-    const { stdout } = await execFileAsync("python", ["bench/run.py", "--policy", policy, "--profile", profile], {
-      cwd: REPO_DIR,
-    });
+    const { stdout } = await execFileAsync("python",
+      ["bench/run.py", "--extensive", "--policy", policy, "--profile", profile],
+      { cwd: REPO_DIR, }
+    );
     return stdout;
   } catch (error) {
     logWithTimestamp("Benchmark script failed; continuing to stream latest results.");
@@ -387,24 +388,24 @@ app.post(
       res.status(404).json({ error: "No benchmark results found" });
       return;
     }
-    
+
     if (policy === "prequal") {
       logWithTimestamp("Renaming prequal results to include commit sha...");
       latestPath = await renamePrequalResults(latestPath);
     }
-    
+
     streamPathAsZip(res, latestPath);
   })
 );
 
 const server = USE_HTTPS
   ? https.createServer(
-      {
-        key: fs.readFileSync(CERT_KEY_PATH),
-        cert: fs.readFileSync(CERT_PATH),
-      },
-      app
-    )
+    {
+      key: fs.readFileSync(CERT_KEY_PATH),
+      cert: fs.readFileSync(CERT_PATH),
+    },
+    app
+  )
   : app;
 
 server.listen(PORT, () => {

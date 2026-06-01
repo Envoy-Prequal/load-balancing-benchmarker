@@ -1,6 +1,6 @@
 # Bench Runner
 
-Small server to run benchmarks on a device remotely for consistent benches. Uses git to navigate repo and then runs bench in the specified state using `python bench/run.py` from within the repo.
+Small server to run benchmarks on a device remotely for consistent benches. Uses git to navigate repo and then runs bench in the specified state using `python bench/run.py --extensive` from within the repo.
 
 - Main bench assets and tooling live under `19b/`, this is just the repo itself.
 - Root `server.js` is a simple entry point for running the benchmarks remotely.
@@ -18,8 +18,8 @@ Small server to run benchmarks on a device remotely for consistent benches. Uses
 - `GET /ping`: health check, returns `{ ok: true }`.
 - `POST /bench`: runs a benchmark and returns a zip of the latest result directory.
 	- JSON body:
-		- `policy` (string, default `prequal`) -> forwarded as `--policy` to `python bench/run.py`.
-		- `profile` (string, default `realistic`) -> forwarded as `--profile` to `python bench/run.py`.
+		- `policy` (string, default `prequal`) -> forwarded as `--policy` to `python bench/run.py --extensive`.
+		- `profile` (string, default `realistic`) -> forwarded as `--profile` to `python bench/run.py --extensive`.
 		- `commitSha` (string | null) -> if provided, server fetches and checks out that commit in detached HEAD.
 		- `branch` (string, default `main`) -> used when `commitSha` is empty; server checks out latest commit on `origin/<branch>`.
 	- Handling details:
