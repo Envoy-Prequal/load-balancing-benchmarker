@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "archiver": "^6.0.2",
-    "express": "^4.19.2"
+    "express": "^4.19.2",
+    "http-proxy-middleware": "^4.1.0"
   }
 }

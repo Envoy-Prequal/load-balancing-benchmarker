@@ -4,8 +4,20 @@ const https = require("https");
 const express = require("express");
 const archiver = require("archiver");
 const { execFile } = require("child_process");
+const { createProxyMiddleware } = require('http-proxy-middleware');
 
 const app = express();
+
+app.use(
+  '/grafana', 
+  createProxyMiddleware({
+    target: process.env.GRAFANA_URL || "http://localhost:3000",
+    changeOrigin: true,
+    ws: true,
+    pathRewrite: (path, req) => req.originalUrl,
+  })
+);
+
 app.use(express.json());
 
 const PORT = Number(process.env.PORT || 8443);
