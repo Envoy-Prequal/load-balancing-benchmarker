@@ -385,6 +385,31 @@ function aggregateRun(dir) {
   };
 }
 
+// Aggregate RPS for a run: prefer the recorded meta value, else derive it from a
+// nighthawk.json (requests_per_second x concurrency) so older runs still show it.
+function runRps(dir, metaRps) {
+  if (metaRps != null) return metaRps;
+  let files;
+  try {
+    const reps = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && /^rep/.test(e.name))
+      .map((e) => path.join(dir, e.name, "nighthawk.json"));
+    files = reps.length ? reps : [path.join(dir, "nighthawk.json")];
+  } catch {
+    return null;
+  }
+  const num = (x) => (x && typeof x === "object" ? Number(x.value) : Number(x));
+  for (const f of files) {
+    try {
+      const o = JSON.parse(fs.readFileSync(f, "utf-8")).options || {};
+      const rps = num(o.requests_per_second), c = num(o.concurrency);
+      if (rps && c) return Math.round(rps * c);
+      if (rps) return Math.round(rps);
+    } catch {}
+  }
+  return null;
+}
+
 app.get("/results.json", (req, res) => {
   try {
     if (!fs.existsSync(RESULTS_DIR)) return res.json({ total: 0, offset: 0, limit: 0, runs: [] });
@@ -404,7 +429,7 @@ app.get("/results.json", (req, res) => {
       try { meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf-8")); } catch {}
       return {
         name, ...parseRunDir(name), ...(aggregateRun(dir) || { reps: 0 }),
-        branch: meta.branch || null, rps: meta.rps || null,
+        branch: meta.branch || null, rps: runRps(dir, meta.rps),
       };
     });
     res.json({ total: names.length, offset, limit, runs });
@@ -703,6 +728,7 @@ app.get("/", (req, res) => {
           card.appendChild(head);
           var mw=document.createElement("div"); mw.className="run-metrics";
           if(r.reps){
+            if(r.rps!=null) mw.appendChild(metric("rps",String(r.rps)));
             mw.appendChild(metric("p50",ms(r.p50)));
             mw.appendChild(metric("p95",ms(r.p95)));
             mw.appendChild(metric("p99",ms(r.p99)));
