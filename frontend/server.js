@@ -67,6 +67,36 @@ class RequestQueue {
 
 const requestQueue = new RequestQueue();
 
+// --- live job progress -------------------------------------------------------
+// Coarse state of the in-flight benchmark, read by GET /progress (which bypasses
+// the queue) so the UI can show a live progress bar. Results themselves are only
+// ever served when the whole run finishes, so the bar never implies partial data.
+let job = null;
+const PHASE_LABELS = {
+  checkout: "Checking out & assembling tree",
+  build: "Building images",
+  run: "Running benchmark",
+  collect: "Collecting results",
+  done: "Complete",
+  error: "Failed",
+};
+
+function startJob(params) {
+  job = { phase: "checkout", params, startedAt: Date.now(), endedAt: null, error: null };
+}
+function jobPhase(phase) {
+  if (job) job.phase = phase;
+}
+function finishJob(phase, error) {
+  if (job) { job.phase = phase; job.endedAt = Date.now(); job.error = error || null; }
+}
+function estimateTotalSec({ reps, duration } = {}) {
+  const r = Number(reps) || 1;
+  const d = Number(duration) || 60;
+  // checkout+build, then per-rep (nighthawk + fresh-fleet reset), then collect.
+  return 150 + r * (d + 180) + 45;
+}
+
 function wrapQueued(handler) {
   return (req, res) => {
     requestQueue.enqueue(async () => {
@@ -180,9 +210,11 @@ async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, dur
   ]);
 
   logWithTimestamp(`Building images :${sha} on ${BENCH_HOST}...`);
+  jobPhase("build");
   await runRemote("build", "--tag", sha, "--push");
 
   logWithTimestamp(`Running benchmark on ${BENCH_HOST}...`);
+  jobPhase("run");
   try {
     const { stdout } = await runRemote(
       "run", "--policy", policy, "--profile", profile, "--image-tag", sha,
@@ -305,6 +337,27 @@ app.get("/readme", (req, res) => {
   }
 });
 
+// Live progress for the UI. Deliberately NOT queued, so it answers instantly
+// while a benchmark is running.
+app.get("/progress", (req, res) => {
+  if (!job) return res.json({ active: false });
+  const elapsedSec = Math.round((Date.now() - job.startedAt) / 1000);
+  const terminal = job.phase === "done" || job.phase === "error";
+  const totalSec = estimateTotalSec(job.params);
+  const percent =
+    job.phase === "done" ? 100 : Math.min(99, Math.round((elapsedSec / totalSec) * 100));
+  res.json({
+    active: !terminal,
+    phase: job.phase,
+    label: PHASE_LABELS[job.phase] || job.phase,
+    percent,
+    elapsedSec,
+    etaSec: terminal ? 0 : Math.max(0, totalSec - elapsedSec),
+    params: job.params,
+    error: job.error,
+  });
+});
+
 app.get("/", (req, res) => {
   res
     .status(200)
@@ -314,183 +367,225 @@ app.get("/", (req, res) => {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Bench Runner</title>
+    <title>Prequal Bench Runner</title>
     <style>
-      :root {
-        color-scheme: light;
+      :root{
+        --accent:#4f46e5; --accent-2:#6366f1;
+        --bg:#f1f5f9; --card:#ffffff; --ink:#0f172a; --muted:#64748b;
+        --border:#e2e8f0; --ok:#16a34a; --err:#dc2626; --radius:12px;
+        color-scheme:light;
       }
-      body {
-        font-family: Arial, sans-serif;
-        margin: 24px;
-        max-width: 720px;
-      }
-      h1 {
-        font-size: 20px;
-        margin-bottom: 12px;
-      }
-      .field {
-        margin: 12px 0;
-      }
-      label {
-        display: block;
-        font-weight: 600;
-        margin-bottom: 6px;
-      }
-      input {
-        width: 100%;
-        padding: 8px 10px;
-        font-size: 14px;
-      }
-      .row {
-        display: flex;
-        gap: 12px;
-      }
-      .row .field {
-        flex: 1;
-      }
-      button {
-        padding: 10px 14px;
-        font-size: 14px;
-        cursor: pointer;
-      }
-      #status {
-        margin-top: 12px;
-        font-size: 13px;
-      }
+      *{box-sizing:border-box}
+      body{margin:0;background:var(--bg);color:var(--ink);line-height:1.45;
+        font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+      header{max-width:880px;margin:0 auto;padding:30px 24px 6px}
+      h1{font-size:23px;margin:0 0 4px;letter-spacing:-.01em}
+      .sub{color:var(--muted);margin:0;font-size:14px}
+      main{max-width:880px;margin:0 auto;padding:16px 24px 56px;display:flex;flex-direction:column;gap:18px}
+      .card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+        padding:20px;box-shadow:0 1px 3px rgba(15,23,42,.05)}
+      .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px}
+      .field label{display:block;font-weight:600;font-size:11px;color:var(--muted);
+        margin-bottom:5px;text-transform:uppercase;letter-spacing:.04em}
+      .field input{width:100%;padding:9px 11px;font-size:14px;border:1px solid var(--border);
+        border-radius:8px;background:#fff;color:var(--ink);transition:border-color .15s,box-shadow .15s}
+      .field input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,70,229,.15)}
+      .field input::placeholder{color:#cbd5e1}
+      .actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px;align-items:center}
+      button,.btn-link{font:inherit;font-size:14px;font-weight:600;padding:10px 16px;border-radius:9px;
+        border:1px solid var(--border);background:#fff;color:var(--ink);cursor:pointer;
+        text-decoration:none;transition:background .15s,opacity .15s,transform .05s}
+      button:hover:not(:disabled),.btn-link:hover{background:#f8fafc}
+      button:active:not(:disabled){transform:translateY(1px)}
+      button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+      button.primary:hover:not(:disabled){background:var(--accent-2)}
+      button:disabled{opacity:.5;cursor:not-allowed}
+      .hidden{display:none!important}
+      form.disabled{opacity:.55;pointer-events:none}
+      .steps{display:flex;gap:8px;margin-bottom:18px}
+      .step{flex:1;display:flex;flex-direction:column;align-items:center;gap:7px;font-size:12px;color:var(--muted)}
+      .step .dot{width:28px;height:28px;border-radius:50%;border:2px solid var(--border);
+        display:flex;align-items:center;justify-content:center;font-weight:700;background:#fff;transition:all .2s}
+      .step.active{color:var(--accent);font-weight:600}
+      .step.active .dot{border-color:var(--accent);color:var(--accent);box-shadow:0 0 0 4px rgba(79,70,229,.12)}
+      .step.done{color:var(--ink)}
+      .step.done .dot{border-color:var(--ok);background:var(--ok);color:#fff}
+      .bar{height:12px;background:var(--border);border-radius:99px;overflow:hidden}
+      .bar-fill{height:100%;width:0;border-radius:99px;transition:width .6s ease;
+        background:linear-gradient(90deg,var(--accent),var(--accent-2));background-size:200% 100%;
+        animation:flow 2s linear infinite}
+      .bar-fill.err{background:var(--err);animation:none}
+      @keyframes flow{0%{background-position:0 0}100%{background-position:-200% 0}}
+      .prog-meta{display:flex;justify-content:space-between;gap:12px;margin-top:11px;font-size:13px}
+      #phase-label{font-weight:600}
+      #prog-stats{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+      .warn{margin:15px 0 0;padding:10px 12px;border-radius:8px;font-size:13px;
+        background:#fffbeb;border:1px solid #fde68a;color:#92400e}
+      .warn.err{background:#fef2f2;border-color:#fecaca;color:#991b1b}
+      .warn.ok-warn{background:#f0fdf4;border-color:#bbf7d0;color:#166534}
+      #status{margin:4px 0;font-size:14px;min-height:20px}
+      #status .ok{color:var(--ok);font-weight:600}
+      #status .err{color:var(--err);font-weight:600}
+      pre#table-output{overflow:auto;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;
+        font-size:12.5px;line-height:1.55;margin:10px 0 0;max-height:540px;
+        font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+      pre#table-output:empty{display:none}
     </style>
   </head>
   <body>
-    <h1>Bench Runner</h1>
-    <form id="bench-form">
-      <div class="row">
-        <div class="field">
-          <label for="policy">Policy</label>
-          <input id="policy" name="policy" value="${DEFAULT_POLICY}" />
+    <header>
+      <h1>Prequal Bench Runner</h1>
+      <p class="sub">Run a k3s load-test on the testbed and pull the results.</p>
+    </header>
+    <main>
+      <section class="card">
+        <form id="bench-form">
+          <div class="grid">
+            <div class="field"><label for="policy">Policy</label><input id="policy" value="${DEFAULT_POLICY}" /></div>
+            <div class="field"><label for="profile">Profile</label><input id="profile" value="${DEFAULT_PROFILE}" /></div>
+            <div class="field"><label for="branch">Branch</label><input id="branch" value="${DEFAULT_BRANCH}" /></div>
+            <div class="field"><label for="commitSha">Commit SHA</label><input id="commitSha" placeholder="optional, overrides branch" /></div>
+            <div class="field"><label for="reps">Reps</label><input id="reps" type="number" min="1" placeholder="1" /></div>
+            <div class="field"><label for="rps">Aggregate RPS</label><input id="rps" type="number" min="1" placeholder="4000" /></div>
+            <div class="field"><label for="duration">Sec / rep</label><input id="duration" type="number" min="1" placeholder="60" /></div>
+            <div class="field"><label for="antagonistSeed">Antagonist seed</label><input id="antagonistSeed" type="number" placeholder="off" /></div>
+          </div>
+          <div class="actions">
+            <button class="primary" type="submit" id="run-btn">Run Benchmark</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card hidden" id="progress-card">
+        <div class="steps">
+          <div class="step"><div class="dot">1</div><span>Checkout</span></div>
+          <div class="step"><div class="dot">2</div><span>Build</span></div>
+          <div class="step"><div class="dot">3</div><span>Run</span></div>
+          <div class="step"><div class="dot">4</div><span>Collect</span></div>
         </div>
-        <div class="field">
-          <label for="profile">Profile</label>
-          <input id="profile" name="profile" value="${DEFAULT_PROFILE}" />
+        <div class="bar"><div class="bar-fill" id="bar-fill"></div></div>
+        <div class="prog-meta"><span id="phase-label"></span><span id="prog-stats"></span></div>
+        <p class="warn" id="prog-warn"></p>
+      </section>
+
+      <section class="card">
+        <div class="actions">
+          <button id="show-table">Refresh results table</button>
+          <button id="download-results">Download all results</button>
+          <a class="btn-link" href="/grafana" target="_blank" rel="noopener">Open Grafana</a>
         </div>
-      </div>
-      <div class="field">
-        <label for="commitSha">Commit SHA (optional)</label>
-        <input id="commitSha" name="commitSha" placeholder="e.g. c736cae1ef4e98df..." />
-      </div>
-      <div class="row">
-        <div class="field">
-          <label for="reps">Reps</label>
-          <input id="reps" name="reps" type="number" placeholder="1" />
-        </div>
-        <div class="field">
-          <label for="rps">Aggregate RPS</label>
-          <input id="rps" name="rps" type="number" placeholder="4000" />
-        </div>
-        <div class="field">
-          <label for="duration">Seconds per rep</label>
-          <input id="duration" name="duration" type="number" placeholder="60" />
-        </div>
-        <div class="field">
-          <label for="antagonistSeed">Antagonist seed (blank = off)</label>
-          <input id="antagonistSeed" name="antagonistSeed" type="number" placeholder="" />
-        </div>
-      </div>
-      <div class="field">
-        <label for="branch">Branch (used when commit SHA is empty)</label>
-        <input id="branch" name="branch" value="${DEFAULT_BRANCH}" />
-      </div>
-      <div class="row">
-        <button type="submit">Run Benchmark</button>
-        <button type="button" id="download-results">Download All Results</button>
-        <button type="button" id="show-table">Show Results Table</button>
-      </div>
-    </form>
-    <div id="status"></div>
-    <pre id="table-output"></pre>
+        <div id="status"></div>
+        <pre id="table-output"></pre>
+      </section>
+    </main>
     <script>
-      const form = document.getElementById("bench-form");
-      const downloadResults = document.getElementById("download-results");
-      const showTable = document.getElementById("show-table");
-      const status = document.getElementById("status");
-      const tableOutput = document.getElementById("table-output");
+      (function(){
+        function $(id){ return document.getElementById(id); }
+        var form=$("bench-form"), runBtn=$("run-btn"), card=$("progress-card");
+        var barFill=$("bar-fill"), phaseLabel=$("phase-label"), progStats=$("prog-stats"), progWarn=$("prog-warn");
+        var statusEl=$("status"), tableOut=$("table-output"), showTableBtn=$("show-table"), downloadBtn=$("download-results");
+        var stepEls=Array.prototype.slice.call(document.getElementsByClassName("step"));
+        var poll=null, running=false, weStarted=false, lastElapsed=0;
+        var RUNWARN="⏳ Benchmark in progress — results appear only when the full run completes (no partial data).";
 
-      function setStatus(message) {
-        status.textContent = message;
-      }
+        function esc(s){ return String(s).replace(/[&<>]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;"}[c];}); }
+        function fmt(s){ s=Math.max(0,Math.round(s||0)); var m=Math.floor(s/60); return m? m+"m "+(s%60)+"s" : s+"s"; }
+        function idxOf(p){ return {checkout:0,build:1,run:2,collect:3,done:4}[p]; }
 
-      function setTable(text) {
-        tableOutput.textContent = text;
-      }
-
-      form.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        setStatus("Starting benchmark...");
-
-        const payload = {
-          policy: document.getElementById("policy").value.trim(),
-          profile: document.getElementById("profile").value.trim(),
-          commitSha: document.getElementById("commitSha").value.trim() || null,
-          branch: document.getElementById("branch").value.trim(),
-          reps: Number(document.getElementById("reps").value) || null,
-          rps: Number(document.getElementById("rps").value) || null,
-          duration: Number(document.getElementById("duration").value) || null,
-          antagonistSeed: document.getElementById("antagonistSeed").value === "" ? null : Number(document.getElementById("antagonistSeed").value),
-        };
-
-        try {
-          const response = await fetch("/bench", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(payload),
-          });
-
-          if (!response.ok) {
-            const errorBody = await response.text();
-            setStatus(\`Request failed: \${response.status} \${response.statusText}. \${errorBody}\`);
-            return;
-          }
-
-          const blob = await response.blob();
-          const url = URL.createObjectURL(blob);
-          const link = document.createElement("a");
-          const disposition = response.headers.get("content-disposition") || "results.zip";
-          const match = disposition.match(/filename=\"?([^\";]+)\"?/);
-          link.href = url;
-          link.download = match ? match[1] : "results.zip";
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-          URL.revokeObjectURL(url);
-          setStatus("Benchmark complete. Download started.");
-        } catch (error) {
-          setStatus(\`Request failed: \${error.message}\`);
+        function setBusy(on){
+          running=on;
+          runBtn.disabled=on; showTableBtn.disabled=on; downloadBtn.disabled=on;
+          form.classList.toggle("disabled", on);
         }
-      });
-
-      downloadResults.addEventListener("click", () => {
-        window.location.href = "/results";
-      });
-
-      showTable.addEventListener("click", async () => {
-        setStatus("Loading table...");
-        setTable("");
-
-        try {
-          const response = await fetch("/table");
-          if (!response.ok) {
-            const errorBody = await response.text();
-            setStatus(\`Request failed: \${response.status} \${response.statusText}. \${errorBody}\`);
-            return;
+        function steps(phase){
+          var idx=idxOf(phase); if(idx===undefined) idx=-1;
+          for(var i=0;i<stepEls.length;i++){
+            stepEls[i].className="step";
+            if(phase==="error") continue;
+            if(i<idx) stepEls[i].className="step done";
+            else if(i===idx) stepEls[i].className="step active";
           }
-
-          const text = await response.text();
-          setTable(text || "(no results)");
-          setStatus("Table loaded.");
-        } catch (error) {
-          setStatus(\`Request failed: \${error.message}\`);
         }
-      });
+        function render(p){
+          var pct=(p.percent==null)?0:p.percent;
+          barFill.style.width=pct+"%";
+          barFill.className = p.phase==="error" ? "bar-fill err" : "bar-fill";
+          phaseLabel.textContent = p.label || p.phase || "";
+          if(p.elapsedSec!=null) lastElapsed=p.elapsedSec;
+          var bits=[];
+          if(p.elapsedSec!=null) bits.push("elapsed "+fmt(p.elapsedSec));
+          if(p.active && p.etaSec) bits.push("~"+fmt(p.etaSec)+" left");
+          bits.push(pct+"%");
+          progStats.textContent=bits.join("   ·   ");
+          steps(p.phase);
+          if(p.phase==="error"){ progWarn.textContent="✖ "+(p.error||"Benchmark failed"); progWarn.className="warn err"; }
+          else if(p.phase==="done"){ progWarn.textContent="✓ Run complete — results downloaded; table refreshed below."; progWarn.className="warn ok-warn"; }
+          else { progWarn.textContent=RUNWARN; progWarn.className="warn"; }
+        }
+        function stopPoll(){ if(poll){ clearInterval(poll); poll=null; } }
+        function startPoll(){
+          stopPoll();
+          poll=setInterval(function(){
+            fetch("/progress").then(function(r){return r.json();}).then(function(p){
+              if(!p || (p.active===false && !p.phase)) return;
+              render(p);
+              if(p.active===false && !weStarted){
+                stopPoll(); setBusy(false);
+                if(p.phase==="done"){ statusEl.innerHTML='<span class="ok">✓ Run finished.</span>'; loadTable(); }
+                else { statusEl.innerHTML='<span class="err">✖ '+esc(p.error||"Run failed")+'</span>'; }
+              }
+            }).catch(function(){});
+          },2000);
+        }
+        function payload(){
+          function v(id){ return ($(id).value||"").trim(); }
+          function n(id){ var x=$(id).value; return x===""? null : Number(x); }
+          return { policy:v("policy"), profile:v("profile"), commitSha:v("commitSha")||null, branch:v("branch"),
+            reps:n("reps")||null, rps:n("rps")||null, duration:n("duration")||null,
+            antagonistSeed: $("antagonistSeed").value===""? null : Number($("antagonistSeed").value) };
+        }
+        function loadTable(){
+          fetch("/table").then(function(r){ return r.ok? r.text() : r.text().then(function(t){ throw new Error(t||r.statusText); }); })
+          .then(function(t){ tableOut.textContent=(t&&t.trim())? t : "(no results yet)"; })
+          .catch(function(e){ tableOut.textContent="Failed to load table: "+e.message; });
+        }
+
+        form.addEventListener("submit", function(e){
+          e.preventDefault();
+          if(running) return;
+          weStarted=true; statusEl.textContent=""; tableOut.textContent="";
+          card.classList.remove("hidden");
+          render({phase:"checkout", label:"Starting…", percent:1, active:true, elapsedSec:0});
+          setBusy(true); startPoll();
+          fetch("/bench",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload())})
+          .then(function(resp){
+            if(!resp.ok){ return resp.text().then(function(t){ throw new Error(resp.status+" "+resp.statusText+(t?" — "+t:"")); }); }
+            return resp.blob().then(function(blob){
+              var disp=resp.headers.get("content-disposition")||"results.zip";
+              var m=disp.match(/filename="?([^";]+)"?/);
+              var a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=m? m[1] : "results.zip";
+              document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(a.href);
+            });
+          })
+          .then(function(){
+            stopPoll(); render({phase:"done", label:"Complete", percent:100, active:false, elapsedSec:lastElapsed});
+            setBusy(false); statusEl.innerHTML='<span class="ok">✓ Benchmark complete — results downloaded.</span>'; loadTable();
+          })
+          .catch(function(err){
+            stopPoll(); render({phase:"error", label:"Failed", percent:100, active:false, error:err.message, elapsedSec:lastElapsed});
+            setBusy(false); statusEl.innerHTML='<span class="err">✖ '+esc(err.message)+'</span>';
+          })
+          .then(function(){ weStarted=false; });
+        });
+
+        showTableBtn.addEventListener("click", function(){ if(!running) loadTable(); });
+        downloadBtn.addEventListener("click", function(){ if(!running) window.location.href="/results"; });
+
+        // Attach to a run already in progress (e.g. started elsewhere, or after a refresh).
+        fetch("/progress").then(function(r){return r.json();}).then(function(p){
+          if(p && p.active){ weStarted=false; card.classList.remove("hidden"); setBusy(true); render(p); startPoll(); }
+        }).catch(function(){});
+      })();
     </script>
   </body>
 </html>`);
@@ -508,22 +603,32 @@ app.post(
     const duration = req.body?.duration || null;
     const antagonistSeed = req.body?.antagonistSeed ?? null;
 
-    const benchmarkOutput = await runBenchmark({ policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed });
+    const params = { policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed };
+    startJob(params);
+    try {
+      const benchmarkOutput = await runBenchmark(params);
 
-    const remotePath = await getLatestResultPath(benchmarkOutput);
-    if (!remotePath) {
-      res.status(404).json({ error: "No benchmark results found" });
-      return;
+      jobPhase("collect");
+      const remotePath = await getLatestResultPath(benchmarkOutput);
+      if (!remotePath) {
+        finishJob("error", "No benchmark results found");
+        res.status(404).json({ error: "No benchmark results found" });
+        return;
+      }
+
+      let latestPath = await pullRemoteResults(remotePath);
+
+      if (policy === "prequal") {
+        logWithTimestamp("Renaming prequal results to include commit sha...");
+        latestPath = await renamePrequalResults(latestPath);
+      }
+
+      finishJob("done");
+      streamPathAsZip(res, latestPath);
+    } catch (error) {
+      finishJob("error", error.message);
+      throw error;
     }
-
-    let latestPath = await pullRemoteResults(remotePath);
-
-    if (policy === "prequal") {
-      logWithTimestamp("Renaming prequal results to include commit sha...");
-      latestPath = await renamePrequalResults(latestPath);
-    }
-
-    streamPathAsZip(res, latestPath);
   })
 );
 
