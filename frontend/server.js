@@ -398,9 +398,15 @@ app.get("/results.json", (req, res) => {
         const tb = (b.match(/(\d{8}T\d{6}Z)$/) || [, ""])[1];
         return ta > tb ? -1 : ta < tb ? 1 : 0; // newest first
       });
-    const runs = names.slice(offset, offset + limit).map((name) => ({
-      name, ...parseRunDir(name), ...(aggregateRun(path.join(RESULTS_DIR, name)) || { reps: 0 }),
-    }));
+    const runs = names.slice(offset, offset + limit).map((name) => {
+      const dir = path.join(RESULTS_DIR, name);
+      let meta = {};
+      try { meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf-8")); } catch {}
+      return {
+        name, ...parseRunDir(name), ...(aggregateRun(dir) || { reps: 0 }),
+        branch: meta.branch || null, rps: meta.rps || null,
+      };
+    });
     res.json({ total: names.length, offset, limit, runs });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -538,6 +544,7 @@ app.get("/", (req, res) => {
       .run-head{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:10px}
       .badge{font-size:11px;font-weight:700;padding:2px 9px;border-radius:99px;background:#eef2ff;color:var(--accent);text-transform:lowercase}
       .badge.latest-b{background:var(--accent);color:#fff}
+      .badge.branch-b{background:#f1f5f9;color:#475569;text-transform:none;font-weight:600}
       .run-id{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;color:var(--muted)}
       .run-time{margin-left:auto;font-size:12px;color:#94a3b8;white-space:nowrap}
       .run-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(72px,1fr));gap:8px}
@@ -690,6 +697,7 @@ app.get("/", (req, res) => {
           var card=document.createElement("div"); card.className="run"+(latest?" latest":"");
           var head=document.createElement("div"); head.className="run-head";
           var b=document.createElement("span"); b.className="badge"+(latest?" latest-b":""); b.textContent=r.policy||"run"; head.appendChild(b);
+          if(r.branch){ var bb=document.createElement("span"); bb.className="badge branch-b"; bb.textContent=r.branch; head.appendChild(bb); }
           var id=document.createElement("span"); id.className="run-id"; id.textContent=(r.sha?r.sha+" · ":"")+(r.profile||""); head.appendChild(id);
           var tm=document.createElement("span"); tm.className="run-time"; tm.title=r.isoTime||""; tm.textContent=(latest?"latest · ":"")+relTime(r.isoTime); head.appendChild(tm);
           card.appendChild(head);
@@ -807,6 +815,16 @@ app.post(
       }
 
       finishJob("done");
+      // Persist run params so the results UI can show branch (and rps/reps/etc.).
+      // branch is only meaningful when the run was branch-driven (no explicit sha).
+      try {
+        fs.writeFileSync(
+          path.join(latestPath, "meta.json"),
+          JSON.stringify({ policy, profile, commitSha, branch: commitSha ? null : branch, rps, reps, duration, antagonistSeed })
+        );
+      } catch (e) {
+        logWithTimestamp("Failed to write meta.json", e.message);
+      }
       streamPathAsZip(res, latestPath);
     } catch (error) {
       finishJob("error", error.message);
