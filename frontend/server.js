@@ -699,20 +699,24 @@ app.get("/", (req, res) => {
             if(progLog.textContent !== p.log){ progLog.textContent = p.log; if(stick) progLog.scrollTop = progLog.scrollHeight; }
           }
         }
-        function stopPoll(){ if(poll){ clearInterval(poll); poll=null; } }
-        function startPoll(){
-          stopPoll();
-          poll=setInterval(function(){
-            fetch("/progress").then(function(r){return r.json();}).then(function(p){
-              if(!p || (p.active===false && !p.phase)) return;
-              render(p);
-              if(p.active===false && !weStarted){
-                stopPoll(); setBusy(false);
-                if(p.phase==="done"){ statusEl.innerHTML='<span class="ok">✓ Run finished.</span>'; loadResults(true); }
-                else { statusEl.innerHTML='<span class="err">✖ '+esc(p.error||"Run failed")+'</span>'; }
-              }
-            }).catch(function(){});
-          },2000);
+        // Always-on heartbeat: every open page reflects the shared global job state, so
+        // when anyone launches a run, everyone sees the progress live (and the run button
+        // locks). The job state lives on the server, so all clients see the same thing.
+        var wasActive=false, hideTimer=null;
+        function tick(){
+          fetch("/progress").then(function(r){return r.json();}).then(function(p){
+            if(!p) return;
+            if(p.active){
+              if(hideTimer){ clearTimeout(hideTimer); hideTimer=null; }
+              card.classList.remove("hidden"); setBusy(true); render(p); wasActive=true;
+            } else if(wasActive){
+              if(p.phase) render(p);          // show the final done/error frame
+              setBusy(false); loadResults(true); wasActive=false;
+              hideTimer=setTimeout(function(){ card.classList.add("hidden"); }, 6000);
+            } else {
+              setBusy(false);
+            }
+          }).catch(function(){});
         }
         function payload(){
           function v(id){ return ($(id).value||"").trim(); }
@@ -786,10 +790,11 @@ app.get("/", (req, res) => {
         form.addEventListener("submit", function(e){
           e.preventDefault();
           if(running) return;
-          weStarted=true; statusEl.textContent=""; progLog.textContent="";
+          statusEl.textContent=""; progLog.textContent="";
+          if(hideTimer){ clearTimeout(hideTimer); hideTimer=null; }
           card.classList.remove("hidden");
           render({phase:"checkout", label:"Starting…", percent:1, active:true, elapsedSec:0});
-          setBusy(true); startPoll();
+          setBusy(true); setTimeout(tick, 600);   // the heartbeat takes over the live view
           fetch("/bench",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload())})
           .then(function(resp){
             if(!resp.ok){ return resp.text().then(function(t){ throw new Error(resp.status+" "+resp.statusText+(t?" — "+t:"")); }); }
@@ -798,17 +803,10 @@ app.get("/", (req, res) => {
               var m=disp.match(/filename="?([^";]+)"?/);
               var a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=m? m[1] : "results.zip";
               document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(a.href);
+              statusEl.innerHTML='<span class="ok">✓ Your run finished — results downloaded.</span>';
             });
           })
-          .then(function(){
-            stopPoll(); render({phase:"done", label:"Complete", percent:100, active:false, elapsedSec:lastElapsed});
-            setBusy(false); statusEl.innerHTML='<span class="ok">✓ Benchmark complete — results downloaded.</span>'; loadResults(true);
-          })
-          .catch(function(err){
-            stopPoll(); render({phase:"error", label:"Failed", percent:100, active:false, error:err.message, elapsedSec:lastElapsed});
-            setBusy(false); statusEl.innerHTML='<span class="err">✖ '+esc(err.message)+'</span>';
-          })
-          .then(function(){ weStarted=false; });
+          .catch(function(err){ statusEl.innerHTML='<span class="err">✖ '+esc(err.message)+'</span>'; });
         });
 
         showTableBtn.addEventListener("click", function(){ loadResults(true); });
@@ -822,10 +820,8 @@ app.get("/", (req, res) => {
         }
         loadResults(true);
 
-        // Attach to a run already in progress (e.g. started elsewhere, or after a refresh).
-        fetch("/progress").then(function(r){return r.json();}).then(function(p){
-          if(p && p.active){ weStarted=false; card.classList.remove("hidden"); setBusy(true); render(p); startPoll(); }
-        }).catch(function(){});
+        // Live shared progress for every open page — poll the global job state forever.
+        setInterval(tick, 2500); tick();
       })();
     </script>
   </body>
