@@ -90,8 +90,8 @@ const PHASE_LABELS = {
   error: "Failed",
 };
 
-function startJob(params) {
-  job = { phase: "checkout", params, startedAt: Date.now(), endedAt: null, error: null, log: [] };
+function startJob(params, id) {
+  job = { id: id ?? null, phase: "checkout", params, startedAt: Date.now(), endedAt: null, error: null, log: [] };
 }
 function jobPhase(phase) {
   if (job) job.phase = phase;
@@ -104,6 +104,110 @@ function estimateTotalSec({ reps, duration } = {}) {
   const d = Number(duration) || 60;
   // checkout+build, then per-rep (nighthawk + fresh-fleet reset), then collect.
   return 150 + r * (d + 180) + 45;
+}
+
+// --- scheduled-run queue -----------------------------------------------------
+// The testbed runs one benchmark at a time. POST /bench appends to this queue and
+// returns immediately; a single worker (pump) drains it in order, so the page can
+// schedule several runs, show them with ETAs (GET /progress), and remove pending
+// ones (DELETE /queue/:id). The run that is currently executing is the live `job`
+// (not in the queue); only not-yet-started runs are removable.
+let nextQueueId = 1;
+// Two FIFO lanes: pipeline (priority) runs drain before UI runs, FIFO within each
+// lane. Two arrays make "pipeline takes priority" structural and enqueue O(1) — no
+// scan-and-insert. Execution order is simply priorityQueue then normalQueue; the
+// only O(n) op is removing an arbitrary id (DELETE /queue/:id), which is inherent.
+const priorityQueue = [];
+const normalQueue = [];
+let draining = false;
+
+// Pending runs in execution order (active run excluded — it is the live `job`).
+function pendingRuns() {
+  return priorityQueue.length ? priorityQueue.concat(normalQueue) : normalQueue;
+}
+
+function enqueueRun(params, priority) {
+  // A completion promise so synchronous callers (the CI pipeline curls /bench and
+  // waits for the result zip) can await the run; async UI callers ignore it.
+  let resolve, reject;
+  const done = new Promise((res, rej) => { resolve = res; reject = rej; });
+  done.catch(() => {}); // async callers don't await — keep it from being "unhandled"
+  const item = { id: nextQueueId++, params, enqueuedAt: Date.now(), priority: !!priority, done, resolve, reject };
+  (priority ? priorityQueue : normalQueue).push(item);
+  pump();
+  return item;
+}
+
+async function pump() {
+  if (draining) return;
+  draining = true;
+  try {
+    let item;
+    while ((item = priorityQueue.shift() || normalQueue.shift())) {
+      startJob(item.params, item.id);
+      try {
+        const resultPath = await executeRun(item.params);
+        finishJob("done");
+        item.resolve(resultPath);
+      } catch (error) {
+        finishJob("error", error.message);
+        item.reject(error);
+        logWithTimestamp("Scheduled run failed", error);
+      }
+    }
+  } finally {
+    draining = false;
+  }
+}
+
+// Each pending run starts once the active run plus everything ahead of it finish,
+// using the same coarse per-run estimate the progress bar uses.
+function queueView() {
+  let lead = 0;
+  if (job && job.phase !== "done" && job.phase !== "error") {
+    lead = Math.max(0, estimateTotalSec(job.params) - (Date.now() - job.startedAt) / 1000);
+  }
+  return pendingRuns().map((item) => {
+    const dur = estimateTotalSec(item.params);
+    const startInSec = Math.round(lead);
+    lead += dur;
+    return { id: item.id, params: item.params, enqueuedAt: item.enqueuedAt, priority: item.priority, startInSec, durSec: Math.round(dur) };
+  });
+}
+
+// Run one benchmark end-to-end and persist its meta.json. Scheduled runs finish
+// asynchronously, so results are served from the results list (not streamed back
+// to the requester); the POST only enqueues.
+async function executeRun(params) {
+  const benchmarkOutput = await runBenchmark(params);
+
+  jobPhase("collect");
+  logLine("── collect results ──");
+  const remotePath = await getLatestResultPath(benchmarkOutput);
+  if (!remotePath) throw new Error("No benchmark results found");
+
+  let latestPath = await pullRemoteResults(remotePath);
+  if (params.policy === "prequal") {
+    logWithTimestamp("Renaming prequal results to include commit sha...");
+    latestPath = await renamePrequalResults(latestPath);
+  }
+
+  // Persist run params so the results UI can show branch/rps/etc. branch is only
+  // meaningful when the run was branch-driven (no explicit sha).
+  try {
+    fs.writeFileSync(
+      path.join(latestPath, "meta.json"),
+      JSON.stringify({
+        policy: params.policy, profile: params.profile, commitSha: params.commitSha,
+        branch: params.commitSha ? null : params.branch,
+        rps: params.rps, reps: params.reps, duration: params.duration,
+        antagonistSeed: params.antagonistSeed,
+      })
+    );
+  } catch (e) {
+    logWithTimestamp("Failed to write meta.json", e.message);
+  }
+  return latestPath;
 }
 
 function wrapQueued(handler) {
@@ -474,7 +578,8 @@ app.get("/readme", (req, res) => {
 // Live progress for the UI. Deliberately NOT queued, so it answers instantly
 // while a benchmark is running.
 app.get("/progress", (req, res) => {
-  if (!job) return res.json({ active: false });
+  const q = queueView();
+  if (!job) return res.json({ active: false, running: false, queue: q });
   const elapsedSec = Math.round((Date.now() - job.startedAt) / 1000);
   const terminal = job.phase === "done" || job.phase === "error";
   const totalSec = estimateTotalSec(job.params);
@@ -482,6 +587,8 @@ app.get("/progress", (req, res) => {
     job.phase === "done" ? 100 : Math.min(99, Math.round((elapsedSec / totalSec) * 100));
   res.json({
     active: !terminal,
+    running: !terminal,
+    id: job.id,
     phase: job.phase,
     label: PHASE_LABELS[job.phase] || job.phase,
     percent,
@@ -490,6 +597,7 @@ app.get("/progress", (req, res) => {
     params: job.params,
     error: job.error,
     log: (job.log || []).join("\n"),
+    queue: q,
   });
 });
 
@@ -536,7 +644,6 @@ app.get("/", (req, res) => {
       button.primary:hover:not(:disabled){background:var(--accent-2)}
       button:disabled{opacity:.5;cursor:not-allowed}
       .hidden{display:none!important}
-      form.disabled{opacity:.55;pointer-events:none}
       .steps{display:flex;gap:8px;margin-bottom:18px}
       .step{flex:1;display:flex;flex-direction:column;align-items:center;gap:7px;font-size:12px;color:var(--muted)}
       .step .dot{width:28px;height:28px;border-radius:50%;border:2px solid var(--border);
@@ -584,6 +691,39 @@ app.get("/", (req, res) => {
       .metric.err .mv{color:var(--ok)} .metric.err.bad .mv{color:var(--err)}
       #results-loading,#results-empty{color:var(--muted);font-size:13px;padding:8px 2px}
       #results-end{height:1px}
+      /* personal car-progress scene (your own scheduled run) */
+      .mycar h2{margin:0 0 10px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+      .race{position:relative;height:56px;border-radius:10px;overflow:hidden;
+        background:linear-gradient(#bfe3ff 0%,#bfe3ff 58%,#86d36f 58%,#5bbb4a 100%)}
+      .race .road{position:absolute;left:0;right:0;top:58%;bottom:0;background:#7c8a99}
+      .race .lane{position:absolute;left:0;right:0;top:76%;height:3px;
+        background:repeating-linear-gradient(90deg,#f8fafc 0 14px,transparent 14px 30px)}
+      .race .finish{position:absolute;right:8px;top:50%;transform:translateY(-50%);font-size:22px;line-height:1;z-index:1}
+      .race .car{position:absolute;left:0;bottom:8px;font-size:26px;line-height:1;
+        transition:left 1.2s ease;will-change:left;z-index:2}
+      .race.queued .car{animation:idle 1.5s ease-in-out infinite}
+      .race.done .car{transition:left .8s ease}
+      @keyframes idle{0%,100%{transform:translateY(0)}50%{transform:translateY(-3px)}}
+      .mycar-meta{display:flex;justify-content:space-between;gap:10px;margin-top:9px;font-size:13px}
+      .mycar-meta .mc-title{font-weight:600}
+      .mycar-meta .mc-eta{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+      /* scheduled-runs queue list */
+      .queue h2{margin:0 0 4px;font-size:15px}
+      .queue .qsub{margin:0 0 12px;color:var(--muted);font-size:13px}
+      .qrow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border:1px solid var(--border);
+        border-radius:10px;padding:10px 12px;margin-bottom:8px;background:#fff}
+      .qrow.prio{border-color:#c7d2fe;background:#f5f7ff}
+      .qrow .qpos{font-weight:700;color:var(--muted);font-variant-numeric:tabular-nums;min-width:18px}
+      .qrow .qbody{flex:1;min-width:150px;display:flex;flex-direction:column;gap:5px}
+      .qrow .qhead{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+      .qrow .qparams{font-size:12.5px;color:var(--muted)}
+      .qrow .qeta{font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+      .badge.prio-b{background:var(--accent);color:#fff;text-transform:none;font-weight:600}
+      .badge.mine-b{background:#dcfce7;color:#166534;text-transform:none;font-weight:600}
+      .qx{border:1px solid var(--border);background:#fff;color:var(--err);font-size:16px;line-height:1;
+        width:30px;height:30px;padding:0;border-radius:8px;cursor:pointer;flex:none}
+      .qx:hover:not(:disabled){background:#fef2f2;border-color:#fecaca}
+      .qx:disabled{opacity:.5;cursor:not-allowed}
       @media (max-width:560px){
         header{padding:20px 16px 4px}
         main{padding:12px 16px 40px;gap:14px}
@@ -620,9 +760,19 @@ app.get("/", (req, res) => {
             <div class="field"><label for="antagonistSeed">Antagonist seed</label><input id="antagonistSeed" type="number" placeholder="off" /></div>
           </div>
           <div class="actions">
-            <button class="primary" type="submit" id="run-btn">Run Benchmark</button>
+            <button class="primary" type="submit" id="run-btn">Schedule Benchmark</button>
           </div>
         </form>
+      </section>
+
+      <section class="card mycar hidden" id="mycar-card">
+        <h2>Your scheduled run</h2>
+        <div class="race" id="race">
+          <div class="road"></div><div class="lane"></div>
+          <span class="finish">🏁</span>
+          <span class="car" id="car">🚗</span>
+        </div>
+        <div class="mycar-meta"><span class="mc-title" id="mc-title"></span><span class="mc-eta" id="mc-eta"></span></div>
       </section>
 
       <section class="card hidden" id="progress-card">
@@ -636,6 +786,12 @@ app.get("/", (req, res) => {
         <div class="prog-meta"><span id="phase-label"></span><span id="prog-stats"></span></div>
         <p class="warn" id="prog-warn"></p>
         <pre class="log" id="prog-log"></pre>
+      </section>
+
+      <section class="card queue hidden" id="queue-card">
+        <h2>Scheduled runs</h2>
+        <p class="qsub">Runs execute one at a time. Pipeline runs jump ahead. Remove a pending run with ✕.</p>
+        <div id="queue-list"></div>
       </section>
 
       <section class="card">
@@ -657,19 +813,34 @@ app.get("/", (req, res) => {
         var form=$("bench-form"), runBtn=$("run-btn"), card=$("progress-card");
         var barFill=$("bar-fill"), phaseLabel=$("phase-label"), progStats=$("prog-stats"), progWarn=$("prog-warn"), progLog=$("prog-log");
         var statusEl=$("status"), resultsEl=$("results"), resultsEnd=$("results-end"), resultsLoading=$("results-loading"), resultsEmpty=$("results-empty"), showTableBtn=$("show-table"), downloadBtn=$("download-results");
+        var myCarCard=$("mycar-card"), raceEl=$("race"), carEl=$("car"), mcTitle=$("mc-title"), mcEta=$("mc-eta");
+        var queueCard=$("queue-card"), queueList=$("queue-list");
         var stepEls=Array.prototype.slice.call(document.getElementsByClassName("step"));
-        var poll=null, running=false, weStarted=false, lastElapsed=0;
+        var lastElapsed=0;
         var RUNWARN="⏳ Benchmark in progress — results appear only when the full run completes (no partial data).";
 
         function esc(s){ return String(s).replace(/[&<>]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;"}[c];}); }
         function fmt(s){ s=Math.max(0,Math.round(s||0)); var m=Math.floor(s/60); return m? m+"m "+(s%60)+"s" : s+"s"; }
         function idxOf(p){ return {checkout:0,build:1,run:2,collect:3,done:4}[p]; }
 
-        function setBusy(on){
-          running=on;
-          runBtn.disabled=on; downloadBtn.disabled=on;
-          form.classList.toggle("disabled", on);
+        // Runs this browser scheduled — a Set for O(1) membership tests, mirrored to
+        // localStorage so a reload still recognises (and animates) your own runs.
+        var MYKEY="prequalMyRuns";
+        var myIds=(function(){ try{ return new Set(JSON.parse(localStorage.getItem(MYKEY)||"[]")); }catch(e){ return new Set(); } })();
+        function saveMine(){ try{ localStorage.setItem(MYKEY, JSON.stringify(Array.from(myIds))); }catch(e){} }
+        function addMine(id){ if(id!=null){ myIds.add(id); saveMine(); } }
+        function dropMine(id){ if(myIds.delete(id)) saveMine(); }
+
+        function refOf(q){ return (q&&q.commitSha) ? q.commitSha : ((q&&q.branch)||"main"); }
+        function paramsLine(q){
+          if(!q) return "";
+          var bits=[];
+          if(q.rps!=null) bits.push(q.rps+" rps");
+          bits.push((q.reps||1)+"×"+(q.duration||60)+"s");
+          bits.push(q.antagonistSeed!=null ? ("antagonist seed "+q.antagonistSeed) : "no antagonist");
+          return bits.join(" · ");
         }
+
         function steps(phase){
           var idx=idxOf(phase); if(idx===undefined) idx=-1;
           for(var i=0;i<stepEls.length;i++){
@@ -692,30 +863,118 @@ app.get("/", (req, res) => {
           progStats.textContent=bits.join("   ·   ");
           steps(p.phase);
           if(p.phase==="error"){ progWarn.textContent="✖ "+(p.error||"Benchmark failed"); progWarn.className="warn err"; }
-          else if(p.phase==="done"){ progWarn.textContent="✓ Run complete — results downloaded; table refreshed below."; progWarn.className="warn ok-warn"; }
+          else if(p.phase==="done"){ progWarn.textContent="✓ Run complete — results below."; progWarn.className="warn ok-warn"; }
           else { progWarn.textContent=RUNWARN; progWarn.className="warn"; }
           if(p.log!=null){
             var stick = progLog.scrollTop + progLog.clientHeight >= progLog.scrollHeight - 24;
             if(progLog.textContent !== p.log){ progLog.textContent = p.log; if(stick) progLog.scrollTop = progLog.scrollHeight; }
           }
         }
-        // Always-on heartbeat: every open page reflects the shared global job state, so
-        // when anyone launches a run, everyone sees the progress live (and the run button
-        // locks). The job state lives on the server, so all clients see the same thing.
-        var wasActive=false, hideTimer=null;
+
+        // --- your own scheduled run: a little car creeping toward the finish ---
+        function setCar(pct){
+          pct=Math.max(0,Math.min(100,pct));
+          carEl.style.left="calc("+pct+"% - "+(0.30*pct).toFixed(1)+"px)"; // keep the car within the lane
+        }
+        var carShownId=null, carDoneTimer=null;
+        function renderMyCar(p){
+          var liveIds=new Set();
+          if(p.running && p.id!=null) liveIds.add(p.id);
+          (p.queue||[]).forEach(function(q){ liveIds.add(q.id); });
+
+          // your front-most run: the active one if it's yours, else the first queued of yours
+          var mine=null, mode=null;
+          if(p.running && myIds.has(p.id)){ mine={id:p.id,params:p.params}; mode="run"; }
+          else { var qq=p.queue||[]; for(var i=0;i<qq.length;i++){ if(myIds.has(qq[i].id)){ mine=qq[i]; mode="queue"; break; } } }
+
+          // forget your runs that are neither active nor pending (finished), keeping the
+          // one we're about to flash as "arrived".
+          var prune=[]; myIds.forEach(function(id){ if(!liveIds.has(id) && !(mine&&id===mine.id)) prune.push(id); });
+
+          if(mine){
+            if(carDoneTimer){ clearTimeout(carDoneTimer); carDoneTimer=null; }
+            carShownId=mine.id;
+            myCarCard.classList.remove("hidden");
+            if(mode==="run"){
+              raceEl.className="race";
+              setCar(p.percent==null?2:Math.max(2,p.percent));
+              mcTitle.textContent="Run #"+mine.id+" · "+(p.label||p.phase||"running");
+              mcEta.textContent=(p.etaSec? "~"+fmt(p.etaSec)+" left · ":"")+(p.percent==null?0:p.percent)+"%";
+            } else {
+              raceEl.className="race queued";
+              setCar(2);
+              mcTitle.textContent="Run #"+mine.id+" · in queue ("+refOf(mine.params)+")";
+              mcEta.textContent="starts in ~"+fmt(mine.startInSec);
+            }
+            prune.forEach(dropMine);
+            return;
+          }
+          if(carShownId!=null && !carDoneTimer){   // your run just finished → drive to the flag
+            var doneId=carShownId; carShownId=null;
+            raceEl.className="race done"; setCar(100);
+            mcTitle.textContent="Run #"+doneId+" · arrived 🏁";
+            mcEta.textContent="results below";
+            carDoneTimer=setTimeout(function(){ myCarCard.classList.add("hidden"); carDoneTimer=null; }, 9000);
+          }
+          prune.forEach(dropMine);
+        }
+
+        // --- scheduled-runs queue list ---
+        function badge(text,cls){ var b=document.createElement("span"); b.className="badge"+(cls?" "+cls:""); b.textContent=text; return b; }
+        function removeQueued(id,btn){
+          if(btn) btn.disabled=true;
+          fetch("/queue/"+id,{method:"DELETE"}).then(function(r){ return r.json(); }).then(function(){
+            dropMine(id);
+            if(carShownId===id){ carShownId=null; if(carDoneTimer){clearTimeout(carDoneTimer);carDoneTimer=null;} myCarCard.classList.add("hidden"); }
+            tick();
+          }).catch(function(){ if(btn) btn.disabled=false; });
+        }
+        function queueRow(q,pos){
+          var row=document.createElement("div"); row.className="qrow"+(q.priority?" prio":"");
+          var posEl=document.createElement("div"); posEl.className="qpos"; posEl.textContent=pos+"."; row.appendChild(posEl);
+          var body=document.createElement("div"); body.className="qbody";
+          var head=document.createElement("div"); head.className="qhead";
+          head.appendChild(badge(q.params.policy||"run"));
+          head.appendChild(badge(refOf(q.params),"branch-b"));
+          if(q.priority) head.appendChild(badge("pipeline","prio-b"));
+          if(myIds.has(q.id)) head.appendChild(badge("yours","mine-b"));
+          body.appendChild(head);
+          var pl=document.createElement("div"); pl.className="qparams"; pl.textContent=paramsLine(q.params); body.appendChild(pl);
+          row.appendChild(body);
+          var eta=document.createElement("div"); eta.className="qeta"; eta.textContent="~"+fmt(q.startInSec)+" to start"; row.appendChild(eta);
+          var x=document.createElement("button"); x.className="qx"; x.title="Remove from queue"; x.textContent="✕";
+          x.addEventListener("click", function(){ removeQueued(q.id,x); });
+          row.appendChild(x);
+          return row;
+        }
+        function renderQueue(q){
+          queueList.innerHTML="";
+          if(!q || !q.length){ queueCard.classList.add("hidden"); return; }
+          queueCard.classList.remove("hidden");
+          q.forEach(function(item,i){ queueList.appendChild(queueRow(item,i+1)); });
+        }
+
+        // Always-on heartbeat: every open page reflects the shared global state — the
+        // running benchmark, the pending queue, and your own car — all from one poll.
+        var wasActive=false, hideTimer=null, lastActiveId=null;
         function tick(){
           fetch("/progress").then(function(r){return r.json();}).then(function(p){
             if(!p) return;
             if(p.active){
               if(hideTimer){ clearTimeout(hideTimer); hideTimer=null; }
-              card.classList.remove("hidden"); setBusy(true); render(p); wasActive=true;
-            } else if(wasActive){
-              if(p.phase) render(p);          // show the final done/error frame
-              setBusy(false); loadResults(true); wasActive=false;
-              hideTimer=setTimeout(function(){ card.classList.add("hidden"); }, 6000);
+              card.classList.remove("hidden"); render(p);
+              if(lastActiveId!=null && p.id!==lastActiveId) loadResults(true); // a previous run just finished
+              lastActiveId=p.id; wasActive=true;
             } else {
-              setBusy(false);
+              if(wasActive){
+                if(p.phase) render(p);            // final done/error frame
+                loadResults(true);
+                hideTimer=setTimeout(function(){ card.classList.add("hidden"); }, 6000);
+              }
+              lastActiveId=null; wasActive=false;
             }
+            renderQueue(p.queue||[]);
+            renderMyCar(p);
           }).catch(function(){});
         }
         function payload(){
@@ -787,30 +1046,25 @@ app.get("/", (req, res) => {
         }
         function sentinelVisible(){ var r=resultsEnd.getBoundingClientRect(); return r.top < (window.innerHeight||document.documentElement.clientHeight)+300; }
 
+        // Schedule a run: enqueue (async=1) and return immediately, so you can keep
+        // queueing while others run. The result appears in the list when it finishes.
         form.addEventListener("submit", function(e){
           e.preventDefault();
-          if(running) return;
-          statusEl.textContent=""; progLog.textContent="";
-          if(hideTimer){ clearTimeout(hideTimer); hideTimer=null; }
-          card.classList.remove("hidden");
-          render({phase:"checkout", label:"Starting…", percent:1, active:true, elapsedSec:0});
-          setBusy(true); setTimeout(tick, 600);   // the heartbeat takes over the live view
-          fetch("/bench",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload())})
-          .then(function(resp){
-            if(!resp.ok){ return resp.text().then(function(t){ throw new Error(resp.status+" "+resp.statusText+(t?" — "+t:"")); }); }
-            return resp.blob().then(function(blob){
-              var disp=resp.headers.get("content-disposition")||"results.zip";
-              var m=disp.match(/filename="?([^";]+)"?/);
-              var a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=m? m[1] : "results.zip";
-              document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(a.href);
-              statusEl.innerHTML='<span class="ok">✓ Your run finished — results downloaded.</span>';
-            });
+          statusEl.textContent="";
+          runBtn.disabled=true;
+          fetch("/bench?async=1",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload())})
+          .then(function(resp){ return resp.json().then(function(d){ if(!resp.ok) throw new Error((d&&d.error)||(resp.status+" "+resp.statusText)); return d; }); })
+          .then(function(d){
+            addMine(d.id);
+            statusEl.innerHTML='<span class="ok">✓ Scheduled run #'+d.id+(d.ahead? " · "+d.ahead+" run"+(d.ahead>1?"s":"")+" ahead":" · starting now")+'</span>';
+            tick(); setTimeout(tick, 800);
           })
-          .catch(function(err){ statusEl.innerHTML='<span class="err">✖ '+esc(err.message)+'</span>'; });
+          .catch(function(err){ statusEl.innerHTML='<span class="err">✖ '+esc(err.message)+'</span>'; })
+          .then(function(){ runBtn.disabled=false; });
         });
 
         showTableBtn.addEventListener("click", function(){ loadResults(true); });
-        downloadBtn.addEventListener("click", function(){ if(!running) window.location.href="/results"; });
+        downloadBtn.addEventListener("click", function(){ window.location.href="/results"; });
 
         // Lazy-load older results as the bottom sentinel scrolls into view.
         if("IntersectionObserver" in window){
@@ -828,57 +1082,62 @@ app.get("/", (req, res) => {
 </html>`);
 });
 
-app.post(
-  "/bench",
-  wrapQueued(async (req, res) => {
-    const policy = req.body?.policy || DEFAULT_POLICY;
-    const profile = req.body?.profile || DEFAULT_PROFILE;
-    const commitSha = req.body?.commitSha || null;
-    const branch = req.body?.branch || DEFAULT_BRANCH;
-    const reps = req.body?.reps || null;
-    const rps = req.body?.rps || null;
-    const duration = req.body?.duration || null;
-    const antagonistSeed = req.body?.antagonistSeed ?? null;
+app.post("/bench", async (req, res) => {
+  const params = {
+    policy: req.body?.policy || DEFAULT_POLICY,
+    profile: req.body?.profile || DEFAULT_PROFILE,
+    commitSha: req.body?.commitSha || null,
+    branch: req.body?.branch || DEFAULT_BRANCH,
+    reps: req.body?.reps || null,
+    rps: req.body?.rps || null,
+    duration: req.body?.duration || null,
+    antagonistSeed: req.body?.antagonistSeed ?? null,
+  };
 
-    const params = { policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed };
-    startJob(params);
-    try {
-      const benchmarkOutput = await runBenchmark(params);
+  // async=1 (the web UI) enqueues and returns 202 immediately. The default is a
+  // synchronous run that holds the connection and streams the result zip back —
+  // the contract the CI pipeline relies on (curl … -o response.zip). Sync
+  // (pipeline) runs default to priority so they jump ahead of pending UI runs.
+  const flag = (v) => v === "1" || v === "true" || v === true;
+  const wantsAsync = flag(req.query.async) || flag(req.body?.async);
+  const priority =
+    req.query.priority != null ? flag(req.query.priority)
+    : req.body?.priority != null ? flag(req.body.priority)
+    : !wantsAsync;
 
-      jobPhase("collect");
-      logLine("── collect results ──");
-      const remotePath = await getLatestResultPath(benchmarkOutput);
-      if (!remotePath) {
-        finishJob("error", "No benchmark results found");
-        res.status(404).json({ error: "No benchmark results found" });
-        return;
-      }
+  const item = enqueueRun(params, priority);
 
-      let latestPath = await pullRemoteResults(remotePath);
+  if (wantsAsync) {
+    const idx = pendingRuns().findIndex((q) => q.id === item.id);
+    const activeAhead = job && job.phase !== "done" && job.phase !== "error" && job.id !== item.id ? 1 : 0;
+    res.status(202).json({ id: item.id, queued: true, priority, ahead: (idx < 0 ? 0 : idx) + activeAhead });
+    return;
+  }
 
-      if (policy === "prequal") {
-        logWithTimestamp("Renaming prequal results to include commit sha...");
-        latestPath = await renamePrequalResults(latestPath);
-      }
+  try {
+    const resultPath = await item.done; // resolves when the worker finishes this run
+    streamPathAsZip(res, resultPath);
+  } catch (error) {
+    logWithTimestamp("Synchronous /bench run failed", error);
+    res.status(500).json({ error: error.message, stderr: error.stderr });
+  }
+});
 
-      finishJob("done");
-      // Persist run params so the results UI can show branch (and rps/reps/etc.).
-      // branch is only meaningful when the run was branch-driven (no explicit sha).
-      try {
-        fs.writeFileSync(
-          path.join(latestPath, "meta.json"),
-          JSON.stringify({ policy, profile, commitSha, branch: commitSha ? null : branch, rps, reps, duration, antagonistSeed })
-        );
-      } catch (e) {
-        logWithTimestamp("Failed to write meta.json", e.message);
-      }
-      streamPathAsZip(res, latestPath);
-    } catch (error) {
-      finishJob("error", error.message);
-      throw error;
+// Remove a still-pending run. The run currently executing is not in the queue and
+// cannot be removed this way.
+app.delete("/queue/:id", (req, res) => {
+  const id = Number(req.params.id);
+  for (const lane of [priorityQueue, normalQueue]) {
+    const i = lane.findIndex((q) => q.id === id);
+    if (i >= 0) {
+      const [removed] = lane.splice(i, 1);
+      removed.reject(new Error("Removed from the queue before it ran."));
+      logWithTimestamp(`Removed queued run #${id} (${removed.params.policy})`);
+      return res.json({ removed: id });
     }
-  })
-);
+  }
+  return res.status(404).json({ error: "Not in queue (already running or finished)." });
+});
 
 const server = USE_HTTPS
   ? https.createServer(
