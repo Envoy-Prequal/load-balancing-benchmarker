@@ -9,10 +9,12 @@ const { createProxyMiddleware } = require('http-proxy-middleware');
 const app = express();
 
 app.use(
-  '/grafana', 
+  '/grafana',
   createProxyMiddleware({
     target: process.env.GRAFANA_URL || "http://localhost:3000",
-    changeOrigin: true,
+    // Keep the browser's Host header: Grafana's CSRF check rejects requests whose
+    // Origin does not match it ("origin not allowed").
+    changeOrigin: false,
     ws: true,
     pathRewrite: (path, req) => req.originalUrl,
   })
@@ -28,6 +30,23 @@ const CERT_PATH = process.env.CERT_PATH || path.join(process.cwd(), "certs", "fu
 const DEFAULT_PROFILE = "realistic";
 const DEFAULT_POLICY = "prequal";
 const DEFAULT_BRANCH = "main";
+
+// The benchmark executes on the k3s testbed; BENCH_HOST is the ssh destination of its
+// control node (see ssh_config for the host entry and key).
+const BENCH_HOST = process.env.BENCH_HOST || "daisy";
+const SSH_OPTS = ["-o", "BatchMode=yes"];
+const REMOTE_REPO = "bench-ci"; // dedicated tree on the bench host, synced per request
+
+// The harness (orchestration: driver + bench fleet manifests) is a separate internal
+// repo, pinned at HARNESS_REF and overlaid onto the commit under test. Everything else
+// (crates, synthetic service, envoy configs, Dockerfile, monitoring) comes from the
+// commit's own 19b tree. 19b has no dependency on the harness; the harness builds 19b.
+const HARNESS_REPO =
+  process.env.HARNESS_REPO ||
+  "git@gitlab.example.org:team/benchmarkingrepo.git";
+const HARNESS_REF = process.env.HARNESS_REF || "origin/main";
+const HARNESS_REPO_DIR = path.join(process.cwd(), "harness");
+const HARNESS_OVERLAY = ["bench", "deploy"]; // merged onto the 19b checkout (no --delete)
 
 const REPO_DIR = path.join(process.cwd(), "19b");
 const BENCH_DIR = path.join(REPO_DIR, "bench");
@@ -88,36 +107,89 @@ async function ensureRepo() {
   if (!fs.existsSync(gitDir)) {
     throw new Error(`Expected git repo at ${REPO_DIR}`);
   }
+}
 
-  await execFileAsync("git", ["fetch", "--tags", "origin"], { cwd: REPO_DIR });
+// Refresh the harness clone to HARNESS_REF (clones it on first use).
+async function ensureHarnessRepo() {
+  if (!fs.existsSync(path.join(HARNESS_REPO_DIR, ".git"))) {
+    await execFileAsync("git", ["clone", HARNESS_REPO, HARNESS_REPO_DIR]);
+  }
+  await execFileAsync(
+    "git",
+    ["fetch", "origin", "--prune", "+refs/heads/*:refs/remotes/origin/*"],
+    { cwd: HARNESS_REPO_DIR }
+  );
+  await execFileAsync("git", ["reset", "--hard"], { cwd: HARNESS_REPO_DIR });
+  await execFileAsync("git", ["checkout", "--detach", HARNESS_REF], { cwd: HARNESS_REPO_DIR });
 }
 
 async function gitCheckout(commitSha, branch = DEFAULT_BRANCH) {
   await ensureRepo();
+  await ensureHarnessRepo();
 
-  // Clean up local history
-  await execFileAsync("git", ["fetch", "origin", "--prune"], { cwd: REPO_DIR });
+  // One fetch per request: GitLab's sshd rate-limits rapid successive connections,
+  // so branches, tags, pruning, and the requested commit share a single connection.
+  // The explicit refspec keeps remote-tracking branches updating — fetching only a
+  // commit sha would silently freeze origin/*.
+  await execFileAsync(
+    "git",
+    [
+      "fetch", "origin", "--tags", "--prune",
+      "+refs/heads/*:refs/remotes/origin/*",
+      ...(commitSha ? [commitSha] : []),
+    ],
+    { cwd: REPO_DIR }
+  );
+
+  // Drop the previous request's harness overlay
+  await execFileAsync("git", ["reset", "--hard"], { cwd: REPO_DIR });
 
   if (commitSha) {
-    // Fetch commit if it's not already present, then check it out in detached HEAD state
-    await execFileAsync("git", ["fetch", "origin", commitSha], { cwd: REPO_DIR });
     await execFileAsync("git", ["switch", "--detach", commitSha], { cwd: REPO_DIR });
-    return;
+  } else {
+    await execFileAsync("git", ["checkout", "-B", branch, `origin/${branch}`], { cwd: REPO_DIR });
   }
 
-  await execFileAsync("git", ["checkout", "-B", branch, `origin/${branch}`], { cwd: REPO_DIR });
+  // Overlay the harness (bench/ + bench fleet manifests) onto the 19b checkout. rsync
+  // merges without --delete, so 19b's own deploy/ (observability) and bench/results
+  // (pulled here) survive; the harness's pinned versions win on same-named paths.
+  for (const sub of HARNESS_OVERLAY) {
+    await execFileAsync("rsync", [
+      "-a",
+      `${path.join(HARNESS_REPO_DIR, sub)}/`,
+      `${path.join(REPO_DIR, sub)}/`,
+    ]);
+  }
 }
 
-async function runBenchmark({ policy, profile, commitSha, branch }) {
+async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed }) {
   logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}`);
   logWithTimestamp("Checking out commit...");
   await gitCheckout(commitSha, branch);
 
-  logWithTimestamp("Running benchmark...");
+  const sha = await getCurrentCommitSha();
+
+  // Sync the checked-out tree to a dedicated remote tree, build sha-tagged images
+  // into the testbed registry, then bench them. Cargo.lock is excluded from
+  // --delete because it is gitignored upstream but required by the image build.
+  logWithTimestamp(`Syncing tree to ${BENCH_HOST}:${REMOTE_REPO}...`);
+  await execFileAsync("rsync", [
+    "-a", "--delete", "--exclude", ".git", "--exclude", "Cargo.lock",
+    "-e", `ssh ${SSH_OPTS.join(" ")}`,
+    `${REPO_DIR}/`, `${BENCH_HOST}:${REMOTE_REPO}/`,
+  ]);
+
+  logWithTimestamp(`Building images :${sha} on ${BENCH_HOST}...`);
+  await runRemote("build", "--tag", sha, "--push");
+
+  logWithTimestamp(`Running benchmark on ${BENCH_HOST}...`);
   try {
-    const { stdout } = await execFileAsync("python",
-      ["bench/run.py", "--extensive", "--policy", policy, "--profile", profile],
-      { cwd: REPO_DIR, }
+    const { stdout } = await runRemote(
+      "run", "--policy", policy, "--profile", profile, "--image-tag", sha,
+      ...(reps ? ["--reps", String(reps)] : []),
+      ...(rps ? ["--rps", String(rps)] : []),
+      ...(duration ? ["--duration", String(duration)] : []),
+      ...(antagonistSeed != null ? ["--antagonist-seed", String(antagonistSeed)] : []),
     );
     return stdout;
   } catch (error) {
@@ -129,9 +201,22 @@ async function runBenchmark({ policy, profile, commitSha, branch }) {
   }
 }
 
+function runRemote(...args) {
+  return execFileAsync("ssh", [
+    ...SSH_OPTS, BENCH_HOST, "python3", "-u", `${REMOTE_REPO}/bench/run_k8s.py`, ...args,
+  ]);
+}
+
+async function pullRemoteResults(remotePath) {
+  logWithTimestamp(`Pulling results from ${BENCH_HOST}:${remotePath}...`);
+  fs.mkdirSync(RESULTS_DIR, { recursive: true });
+  await execFileAsync("scp", [...SSH_OPTS, "-r", `${BENCH_HOST}:${remotePath}`, RESULTS_DIR]);
+  return path.join(RESULTS_DIR, path.basename(remotePath));
+}
+
 async function runComparisonTable() {
   logWithTimestamp("Running comparison table...");
-  const { stdout } = await execFileAsync("python", ["bench/compare.py"], {
+  const { stdout } = await execFileAsync("python3", ["bench/compare.py"], {
     cwd: REPO_DIR,
   });
   return stdout;
@@ -154,12 +239,16 @@ async function renamePrequalResults(latestPath) {
   return targetPath;
 }
 
+const RESULT_MARKERS = ["rep(s) in ", "results in ", "Errored, find error log in "];
+
 async function getLatestResultPath(benchmarkOutput) {
-  const matchLine = benchmarkOutput
-    ?.split(/\r?\n/)
-    .findLast((line) => line.includes("results in ") || line.includes("Errored, find error log in "));
-  return matchLine?.split("results in ")[1]?.trim() ||
-    matchLine?.split("Errored, find error log in ")[1]?.trim();
+  for (const line of (benchmarkOutput?.split(/\r?\n/) || []).reverse()) {
+    const marker = RESULT_MARKERS.find((m) => line.includes(m));
+    if (marker) {
+      return line.split(marker)[1].trim();
+    }
+  }
+  return undefined;
 }
 
 function streamPathAsZip(res, targetPath) {
@@ -287,6 +376,24 @@ app.get("/", (req, res) => {
         <label for="commitSha">Commit SHA (optional)</label>
         <input id="commitSha" name="commitSha" placeholder="e.g. c736cae1ef4e98df..." />
       </div>
+      <div class="row">
+        <div class="field">
+          <label for="reps">Reps</label>
+          <input id="reps" name="reps" type="number" placeholder="1" />
+        </div>
+        <div class="field">
+          <label for="rps">Aggregate RPS</label>
+          <input id="rps" name="rps" type="number" placeholder="4000" />
+        </div>
+        <div class="field">
+          <label for="duration">Seconds per rep</label>
+          <input id="duration" name="duration" type="number" placeholder="60" />
+        </div>
+        <div class="field">
+          <label for="antagonistSeed">Antagonist seed (blank = off)</label>
+          <input id="antagonistSeed" name="antagonistSeed" type="number" placeholder="" />
+        </div>
+      </div>
       <div class="field">
         <label for="branch">Branch (used when commit SHA is empty)</label>
         <input id="branch" name="branch" value="${DEFAULT_BRANCH}" />
@@ -323,6 +430,10 @@ app.get("/", (req, res) => {
           profile: document.getElementById("profile").value.trim(),
           commitSha: document.getElementById("commitSha").value.trim() || null,
           branch: document.getElementById("branch").value.trim(),
+          reps: Number(document.getElementById("reps").value) || null,
+          rps: Number(document.getElementById("rps").value) || null,
+          duration: Number(document.getElementById("duration").value) || null,
+          antagonistSeed: document.getElementById("antagonistSeed").value === "" ? null : Number(document.getElementById("antagonistSeed").value),
         };
 
         try {
@@ -392,14 +503,20 @@ app.post(
     const profile = req.body?.profile || DEFAULT_PROFILE;
     const commitSha = req.body?.commitSha || null;
     const branch = req.body?.branch || DEFAULT_BRANCH;
+    const reps = req.body?.reps || null;
+    const rps = req.body?.rps || null;
+    const duration = req.body?.duration || null;
+    const antagonistSeed = req.body?.antagonistSeed ?? null;
 
-    const benchmarkOutput = await runBenchmark({ policy, profile, commitSha, branch });
+    const benchmarkOutput = await runBenchmark({ policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed });
 
-    let latestPath = await getLatestResultPath(benchmarkOutput);
-    if (!latestPath) {
+    const remotePath = await getLatestResultPath(benchmarkOutput);
+    if (!remotePath) {
       res.status(404).json({ error: "No benchmark results found" });
       return;
     }
+
+    let latestPath = await pullRemoteResults(remotePath);
 
     if (policy === "prequal") {
       logWithTimestamp("Renaming prequal results to include commit sha...");

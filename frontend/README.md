@@ -8,6 +8,22 @@ Small server to run benchmarks on a device remotely for consistent benches. Uses
 
 ## Quick Start
 
+### Configure the benchmark host
+
+Replace `benchuser` in `ssh_config` and `deploy.yaml` with the SSH account
+on the client node. Set `HostName` in the configuration you use to the
+node address reachable from the container. In `deploy.yaml`, set the
+checkout path and the `repo` volume's `hostPath` to the same directory
+on that node. Keep the container mount at `/srv/19b`.
+
+Set `HARNESS_REPO` to the Git URL of the harness containing `bench/` and
+`deploy/` before the first run. For Kubernetes, add it to the bench-server
+container's `env` in `deploy.yaml`. For SSH, replace `gitlab.example.org`
+in the ConfigMap with the Git host for your deploy key. If a local
+`harness/` checkout exists, update its `origin` remote as well.
+
+### Run locally
+
 1. `git clone https://github.com/Envoy-Prequal/envoy-prequal.git 19b`
 2. `npm install`
 3. `node server.js`
