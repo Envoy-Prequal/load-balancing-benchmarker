@@ -425,11 +425,14 @@ app.get("/results.json", (req, res) => {
       });
     const runs = names.slice(offset, offset + limit).map((name) => {
       const dir = path.join(RESULTS_DIR, name);
-      let meta = {};
+      let meta = null;
       try { meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf-8")); } catch {}
       return {
         name, ...parseRunDir(name), ...(aggregateRun(dir) || { reps: 0 }),
-        branch: meta.branch || null, rps: runRps(dir, meta.rps),
+        branch: (meta && meta.branch) || null,
+        rps: runRps(dir, meta && meta.rps),
+        // null = unknown (pre-meta run); else {on, seed} from the recorded params
+        antagonist: meta ? { on: meta.antagonistSeed != null, seed: meta.antagonistSeed ?? null } : null,
       };
     });
     res.json({ total: names.length, offset, limit, runs });
@@ -570,6 +573,8 @@ app.get("/", (req, res) => {
       .badge{font-size:11px;font-weight:700;padding:2px 9px;border-radius:99px;background:#eef2ff;color:var(--accent);text-transform:lowercase}
       .badge.latest-b{background:var(--accent);color:#fff}
       .badge.branch-b{background:#f1f5f9;color:#475569;text-transform:none;font-weight:600}
+      .badge.antag-b{background:#fef3c7;color:#92400e;text-transform:none;font-weight:600}
+      .badge.antag-b.off{background:#f1f5f9;color:#94a3b8}
       .run-id{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;color:var(--muted)}
       .run-time{margin-left:auto;font-size:12px;color:#94a3b8;white-space:nowrap}
       .run-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(72px,1fr));gap:8px}
@@ -579,6 +584,21 @@ app.get("/", (req, res) => {
       .metric.err .mv{color:var(--ok)} .metric.err.bad .mv{color:var(--err)}
       #results-loading,#results-empty{color:var(--muted);font-size:13px;padding:8px 2px}
       #results-end{height:1px}
+      @media (max-width:560px){
+        header{padding:20px 16px 4px}
+        main{padding:12px 16px 40px;gap:14px}
+        .card{padding:15px}
+        h1{font-size:20px}
+        .grid{grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
+        #run-btn{width:100%}
+        .actions .btn-link{flex:1;text-align:center}
+        .run{padding:12px}
+        .run-metrics{grid-template-columns:repeat(auto-fit,minmax(60px,1fr))}
+        .run-time{margin-left:0}
+        .prog-meta{flex-wrap:wrap;gap:3px}
+        #prog-stats{white-space:normal}
+        .log{font-size:11px;max-height:180px}
+      }
     </style>
   </head>
   <body>
@@ -723,6 +743,11 @@ app.get("/", (req, res) => {
           var head=document.createElement("div"); head.className="run-head";
           var b=document.createElement("span"); b.className="badge"+(latest?" latest-b":""); b.textContent=r.policy||"run"; head.appendChild(b);
           if(r.branch){ var bb=document.createElement("span"); bb.className="badge branch-b"; bb.textContent=r.branch; head.appendChild(bb); }
+          if(r.antagonist){
+            var ap=document.createElement("span"); ap.className="badge antag-b"+(r.antagonist.on?"":" off");
+            ap.textContent=r.antagonist.on? ("antagonist · seed "+r.antagonist.seed) : "antagonist · off";
+            head.appendChild(ap);
+          }
           var id=document.createElement("span"); id.className="run-id"; id.textContent=(r.sha?r.sha+" · ":"")+(r.profile||""); head.appendChild(id);
           var tm=document.createElement("span"); tm.className="run-time"; tm.title=r.isoTime||""; tm.textContent=(latest?"latest · ":"")+relTime(r.isoTime); head.appendChild(tm);
           card.appendChild(head);
