@@ -336,6 +336,77 @@ function streamPathAsZip(res, targetPath) {
   archive.finalize();
 }
 
+// --- structured results listing (readable, paginated UI) ---------------------
+// Result dir names: prequal-<sha>-<profile>-<ts> or <policy>-<profile>-<ts>.
+function parseRunDir(name) {
+  const m = name.match(/^(.*)-(\d{8}T\d{6}Z)$/);
+  const ts = m ? m[2] : null;
+  const parts = (m ? m[1] : name).split("-");
+  let policy = parts[0], sha = null, profile;
+  if (parts.length >= 3 && /^[0-9a-f]{7,40}$/i.test(parts[1])) {
+    sha = parts[1]; profile = parts.slice(2).join("-");
+  } else {
+    profile = parts.slice(1).join("-") || null;
+  }
+  const iso = ts && ts.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, "$1-$2-$3T$4:$5:$6Z");
+  return { policy, sha, profile, isoTime: iso || null };
+}
+
+// Aggregate a run's per-rep summary.json files into mean latency + error rate.
+function aggregateRun(dir) {
+  let files;
+  try {
+    const reps = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && /^rep/.test(e.name))
+      .map((e) => path.join(dir, e.name, "summary.json"));
+    files = reps.length ? reps : [path.join(dir, "summary.json")];
+  } catch {
+    return null;
+  }
+  const acc = { p50: [], p95: [], p99: [], p999: [] };
+  let totReq = 0, totOk = 0, n = 0;
+  for (const f of files) {
+    let s;
+    try { s = JSON.parse(fs.readFileSync(f, "utf-8")); } catch { continue; }
+    const lat = s.statistics?.["benchmark_http_client.latency_2xx"]?.percentiles_ms;
+    if (lat) for (const p of Object.keys(acc)) if (lat[p] != null) acc[p].push(lat[p]);
+    const c = s.counters || {};
+    totReq += c["upstream_rq_total"] || 0;
+    totOk += c["benchmark.http_2xx"] || 0;
+    n++;
+  }
+  if (!n) return null;
+  const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  return {
+    reps: n,
+    p50: mean(acc.p50), p95: mean(acc.p95), p99: mean(acc.p99), p999: mean(acc.p999),
+    errPct: totReq ? (100 * (totReq - totOk)) / totReq : null,
+    totalReq: totReq,
+  };
+}
+
+app.get("/results.json", (req, res) => {
+  try {
+    if (!fs.existsSync(RESULTS_DIR)) return res.json({ total: 0, offset: 0, limit: 0, runs: [] });
+    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 12));
+    const names = fs.readdirSync(RESULTS_DIR, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort((a, b) => {
+        const ta = (a.match(/(\d{8}T\d{6}Z)$/) || [, ""])[1];
+        const tb = (b.match(/(\d{8}T\d{6}Z)$/) || [, ""])[1];
+        return ta > tb ? -1 : ta < tb ? 1 : 0; // newest first
+      });
+    const runs = names.slice(offset, offset + limit).map((name) => ({
+      name, ...parseRunDir(name), ...(aggregateRun(path.join(RESULTS_DIR, name)) || { reps: 0 }),
+    }));
+    res.json({ total: names.length, offset, limit, runs });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 app.get("/ping", (req, res) => {
   logWithTimestamp("Received ping");
   res.json({ ok: true });
@@ -461,10 +532,21 @@ app.get("/", (req, res) => {
       #status{margin:4px 0;font-size:14px;min-height:20px}
       #status .ok{color:var(--ok);font-weight:600}
       #status .err{color:var(--err);font-weight:600}
-      pre#table-output{overflow:auto;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;
-        font-size:12.5px;line-height:1.55;margin:10px 0 0;max-height:540px;
-        font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-      pre#table-output:empty{display:none}
+      #results{margin-top:14px;display:flex;flex-direction:column;gap:10px}
+      .run{border:1px solid var(--border);border-radius:10px;padding:13px 15px;background:#fff}
+      .run.latest{border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,70,229,.10)}
+      .run-head{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:10px}
+      .badge{font-size:11px;font-weight:700;padding:2px 9px;border-radius:99px;background:#eef2ff;color:var(--accent);text-transform:lowercase}
+      .badge.latest-b{background:var(--accent);color:#fff}
+      .run-id{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;color:var(--muted)}
+      .run-time{margin-left:auto;font-size:12px;color:#94a3b8;white-space:nowrap}
+      .run-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(72px,1fr));gap:8px}
+      .metric{background:var(--bg);border-radius:7px;padding:7px 9px;text-align:center}
+      .metric .mv{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums}
+      .metric .ml{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:1px}
+      .metric.err .mv{color:var(--ok)} .metric.err.bad .mv{color:var(--err)}
+      #results-loading,#results-empty{color:var(--muted);font-size:13px;padding:8px 2px}
+      #results-end{height:1px}
     </style>
   </head>
   <body>
@@ -506,12 +588,15 @@ app.get("/", (req, res) => {
 
       <section class="card">
         <div class="actions">
-          <button id="show-table">Refresh results table</button>
+          <button id="show-table">Refresh results</button>
           <button id="download-results">Download all results</button>
           <a class="btn-link" href="/grafana" target="_blank" rel="noopener">Open Grafana</a>
         </div>
         <div id="status"></div>
-        <pre id="table-output"></pre>
+        <div id="results"></div>
+        <div id="results-loading" class="hidden">Loading…</div>
+        <div id="results-empty" class="hidden">No results yet — run a benchmark above.</div>
+        <div id="results-end"></div>
       </section>
     </main>
     <script>
@@ -519,7 +604,7 @@ app.get("/", (req, res) => {
         function $(id){ return document.getElementById(id); }
         var form=$("bench-form"), runBtn=$("run-btn"), card=$("progress-card");
         var barFill=$("bar-fill"), phaseLabel=$("phase-label"), progStats=$("prog-stats"), progWarn=$("prog-warn"), progLog=$("prog-log");
-        var statusEl=$("status"), tableOut=$("table-output"), showTableBtn=$("show-table"), downloadBtn=$("download-results");
+        var statusEl=$("status"), resultsEl=$("results"), resultsEnd=$("results-end"), resultsLoading=$("results-loading"), resultsEmpty=$("results-empty"), showTableBtn=$("show-table"), downloadBtn=$("download-results");
         var stepEls=Array.prototype.slice.call(document.getElementsByClassName("step"));
         var poll=null, running=false, weStarted=false, lastElapsed=0;
         var RUNWARN="⏳ Benchmark in progress — results appear only when the full run completes (no partial data).";
@@ -530,7 +615,7 @@ app.get("/", (req, res) => {
 
         function setBusy(on){
           running=on;
-          runBtn.disabled=on; showTableBtn.disabled=on; downloadBtn.disabled=on;
+          runBtn.disabled=on; downloadBtn.disabled=on;
           form.classList.toggle("disabled", on);
         }
         function steps(phase){
@@ -571,7 +656,7 @@ app.get("/", (req, res) => {
               render(p);
               if(p.active===false && !weStarted){
                 stopPoll(); setBusy(false);
-                if(p.phase==="done"){ statusEl.innerHTML='<span class="ok">✓ Run finished.</span>'; loadTable(); }
+                if(p.phase==="done"){ statusEl.innerHTML='<span class="ok">✓ Run finished.</span>'; loadResults(true); }
                 else { statusEl.innerHTML='<span class="err">✖ '+esc(p.error||"Run failed")+'</span>'; }
               }
             }).catch(function(){});
@@ -584,16 +669,65 @@ app.get("/", (req, res) => {
             reps:n("reps")||null, rps:n("rps")||null, duration:n("duration")||null,
             antagonistSeed: $("antagonistSeed").value===""? null : Number($("antagonistSeed").value) };
         }
-        function loadTable(){
-          fetch("/table").then(function(r){ return r.ok? r.text() : r.text().then(function(t){ throw new Error(t||r.statusText); }); })
-          .then(function(t){ tableOut.textContent=(t&&t.trim())? t : "(no results yet)"; })
-          .catch(function(e){ tableOut.textContent="Failed to load table: "+e.message; });
+        var rOffset=0, rTotal=null, rLoading=false, rDone=false, PAGE=12;
+        function relTime(iso){
+          if(!iso) return "";
+          var t=Date.parse(iso); if(isNaN(t)) return "";
+          var s=Math.max(0,(Date.now()-t)/1000);
+          if(s<60) return Math.floor(s)+"s ago";
+          if(s<3600) return Math.floor(s/60)+"m ago";
+          if(s<86400) return Math.floor(s/3600)+"h ago";
+          return Math.floor(s/86400)+"d ago";
         }
+        function ms(v){ return v==null? "–" : (v>=1000? (v/1000).toFixed(2)+"s" : (Math.round(v*10)/10)+"ms"); }
+        function metric(label,val,cls){
+          var d=document.createElement("div"); d.className="metric"+(cls?" "+cls:"");
+          var v=document.createElement("div"); v.className="mv"; v.textContent=val; d.appendChild(v);
+          var l=document.createElement("div"); l.className="ml"; l.textContent=label; d.appendChild(l);
+          return d;
+        }
+        function runCard(r,latest){
+          var card=document.createElement("div"); card.className="run"+(latest?" latest":"");
+          var head=document.createElement("div"); head.className="run-head";
+          var b=document.createElement("span"); b.className="badge"+(latest?" latest-b":""); b.textContent=r.policy||"run"; head.appendChild(b);
+          var id=document.createElement("span"); id.className="run-id"; id.textContent=(r.sha?r.sha+" · ":"")+(r.profile||""); head.appendChild(id);
+          var tm=document.createElement("span"); tm.className="run-time"; tm.title=r.isoTime||""; tm.textContent=(latest?"latest · ":"")+relTime(r.isoTime); head.appendChild(tm);
+          card.appendChild(head);
+          var mw=document.createElement("div"); mw.className="run-metrics";
+          if(r.reps){
+            mw.appendChild(metric("p50",ms(r.p50)));
+            mw.appendChild(metric("p95",ms(r.p95)));
+            mw.appendChild(metric("p99",ms(r.p99)));
+            mw.appendChild(metric("p99.9",ms(r.p999)));
+            mw.appendChild(metric("err",r.errPct==null?"–":r.errPct.toFixed(2)+"%","err"+(r.errPct>1?" bad":"")));
+            mw.appendChild(metric("reps",String(r.reps)));
+          } else {
+            var none=document.createElement("div"); none.className="ml"; none.textContent="no summary found"; mw.appendChild(none);
+          }
+          card.appendChild(mw);
+          return card;
+        }
+        function loadResults(reset){
+          if(rLoading) return;
+          if(reset){ rOffset=0; rTotal=null; rDone=false; resultsEl.innerHTML=""; resultsEmpty.classList.add("hidden"); }
+          if(rDone) return;
+          rLoading=true; resultsLoading.classList.remove("hidden");
+          fetch("/results.json?offset="+rOffset+"&limit="+PAGE).then(function(r){return r.json();}).then(function(d){
+            rTotal=d.total||0;
+            (d.runs||[]).forEach(function(r,i){ resultsEl.appendChild(runCard(r, rOffset===0 && i===0)); });
+            rOffset += (d.runs||[]).length;
+            if(!(d.runs||[]).length || rOffset>=rTotal) rDone=true;
+            resultsEmpty.classList.toggle("hidden", rTotal!==0);
+            rLoading=false; resultsLoading.classList.add("hidden");
+            if(!rDone && sentinelVisible()) loadResults(false); // keep filling short pages
+          }).catch(function(){ rLoading=false; resultsLoading.classList.add("hidden"); });
+        }
+        function sentinelVisible(){ var r=resultsEnd.getBoundingClientRect(); return r.top < (window.innerHeight||document.documentElement.clientHeight)+300; }
 
         form.addEventListener("submit", function(e){
           e.preventDefault();
           if(running) return;
-          weStarted=true; statusEl.textContent=""; tableOut.textContent=""; progLog.textContent="";
+          weStarted=true; statusEl.textContent=""; progLog.textContent="";
           card.classList.remove("hidden");
           render({phase:"checkout", label:"Starting…", percent:1, active:true, elapsedSec:0});
           setBusy(true); startPoll();
@@ -609,7 +743,7 @@ app.get("/", (req, res) => {
           })
           .then(function(){
             stopPoll(); render({phase:"done", label:"Complete", percent:100, active:false, elapsedSec:lastElapsed});
-            setBusy(false); statusEl.innerHTML='<span class="ok">✓ Benchmark complete — results downloaded.</span>'; loadTable();
+            setBusy(false); statusEl.innerHTML='<span class="ok">✓ Benchmark complete — results downloaded.</span>'; loadResults(true);
           })
           .catch(function(err){
             stopPoll(); render({phase:"error", label:"Failed", percent:100, active:false, error:err.message, elapsedSec:lastElapsed});
@@ -618,8 +752,16 @@ app.get("/", (req, res) => {
           .then(function(){ weStarted=false; });
         });
 
-        showTableBtn.addEventListener("click", function(){ if(!running) loadTable(); });
+        showTableBtn.addEventListener("click", function(){ loadResults(true); });
         downloadBtn.addEventListener("click", function(){ if(!running) window.location.href="/results"; });
+
+        // Lazy-load older results as the bottom sentinel scrolls into view.
+        if("IntersectionObserver" in window){
+          new IntersectionObserver(function(es){ if(es[0].isIntersecting) loadResults(false); }, { rootMargin: "300px" }).observe(resultsEnd);
+        } else {
+          window.addEventListener("scroll", function(){ if(sentinelVisible()) loadResults(false); });
+        }
+        loadResults(true);
 
         // Attach to a run already in progress (e.g. started elsewhere, or after a refresh).
         fetch("/progress").then(function(r){return r.json();}).then(function(p){
