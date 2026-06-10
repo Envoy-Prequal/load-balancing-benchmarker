@@ -90,8 +90,8 @@ const PHASE_LABELS = {
   error: "Failed",
 };
 
-function startJob(params, id) {
-  job = { id: id ?? null, phase: "checkout", params, startedAt: Date.now(), endedAt: null, error: null, log: [] };
+function startJob(params, id, submittedBy) {
+  job = { id: id ?? null, submittedBy: submittedBy || null, phase: "checkout", params, startedAt: Date.now(), endedAt: null, error: null, log: [] };
 }
 function jobPhase(phase) {
   if (job) job.phase = phase;
@@ -126,13 +126,13 @@ function pendingRuns() {
   return priorityQueue.length ? priorityQueue.concat(normalQueue) : normalQueue;
 }
 
-function enqueueRun(params, priority) {
+function enqueueRun(params, priority, submittedBy) {
   // A completion promise so synchronous callers (the CI pipeline curls /bench and
   // waits for the result zip) can await the run; async UI callers ignore it.
   let resolve, reject;
   const done = new Promise((res, rej) => { resolve = res; reject = rej; });
   done.catch(() => {}); // async callers don't await — keep it from being "unhandled"
-  const item = { id: nextQueueId++, params, enqueuedAt: Date.now(), priority: !!priority, done, resolve, reject };
+  const item = { id: nextQueueId++, params, enqueuedAt: Date.now(), priority: !!priority, submittedBy: submittedBy || null, done, resolve, reject };
   (priority ? priorityQueue : normalQueue).push(item);
   pump();
   return item;
@@ -144,7 +144,7 @@ async function pump() {
   try {
     let item;
     while ((item = priorityQueue.shift() || normalQueue.shift())) {
-      startJob(item.params, item.id);
+      startJob(item.params, item.id, item.submittedBy);
       try {
         const resultPath = await executeRun(item.params);
         finishJob("done");
@@ -171,7 +171,7 @@ function queueView() {
     const dur = estimateTotalSec(item.params);
     const startInSec = Math.round(lead);
     lead += dur;
-    return { id: item.id, params: item.params, enqueuedAt: item.enqueuedAt, priority: item.priority, startInSec, durSec: Math.round(dur) };
+    return { id: item.id, params: item.params, enqueuedAt: item.enqueuedAt, priority: item.priority, submittedBy: item.submittedBy, startInSec, durSec: Math.round(dur) };
   });
 }
 
@@ -201,7 +201,7 @@ async function executeRun(params) {
         policy: params.policy, profile: params.profile, commitSha: params.commitSha,
         branch: params.commitSha ? null : params.branch,
         rps: params.rps, reps: params.reps, duration: params.duration,
-        antagonistSeed: params.antagonistSeed,
+        antagonistSeed: params.antagonistSeed, submittedBy: job && job.submittedBy,
       })
     );
   } catch (e) {
@@ -534,6 +534,7 @@ app.get("/results.json", (req, res) => {
       return {
         name, ...parseRunDir(name), ...(aggregateRun(dir) || { reps: 0 }),
         branch: (meta && meta.branch) || null,
+        submittedBy: (meta && meta.submittedBy) || null,
         rps: runRps(dir, meta && meta.rps),
         // null = unknown (pre-meta run); else {on, seed} from the recorded params
         antagonist: meta ? { on: meta.antagonistSeed != null, seed: meta.antagonistSeed ?? null } : null,
@@ -589,6 +590,7 @@ app.get("/progress", (req, res) => {
     active: !terminal,
     running: !terminal,
     id: job.id,
+    submittedBy: job.submittedBy,
     phase: job.phase,
     label: PHASE_LABELS[job.phase] || job.phase,
     percent,
@@ -720,6 +722,7 @@ app.get("/", (req, res) => {
       .qrow .qeta{font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
       .badge.prio-b{background:var(--accent);color:#fff;text-transform:none;font-weight:600}
       .badge.mine-b{background:#dcfce7;color:#166534;text-transform:none;font-weight:600}
+      .badge.by-b{background:#ede9fe;color:#6d28d9;text-transform:none;font-weight:600}
       .qx{border:1px solid var(--border);background:#fff;color:var(--err);font-size:16px;line-height:1;
         width:30px;height:30px;padding:0;border-radius:8px;cursor:pointer;flex:none}
       .qx:hover:not(:disabled){background:#fef2f2;border-color:#fecaca}
@@ -854,7 +857,7 @@ app.get("/", (req, res) => {
           var pct=(p.percent==null)?0:p.percent;
           barFill.style.width=pct+"%";
           barFill.className = p.phase==="error" ? "bar-fill err" : "bar-fill";
-          phaseLabel.textContent = p.label || p.phase || "";
+          phaseLabel.textContent = (p.submittedBy? p.submittedBy+" · ":"") + (p.label || p.phase || "");
           if(p.elapsedSec!=null) lastElapsed=p.elapsedSec;
           var bits=[];
           if(p.elapsedSec!=null) bits.push("elapsed "+fmt(p.elapsedSec));
@@ -936,7 +939,7 @@ app.get("/", (req, res) => {
           var head=document.createElement("div"); head.className="qhead";
           head.appendChild(badge(q.params.policy||"run"));
           head.appendChild(badge(refOf(q.params),"branch-b"));
-          if(q.priority) head.appendChild(badge("pipeline","prio-b"));
+          if(q.submittedBy) head.appendChild(badge(q.submittedBy,"by-b"));
           if(myIds.has(q.id)) head.appendChild(badge("yours","mine-b"));
           body.appendChild(head);
           var pl=document.createElement("div"); pl.className="qparams"; pl.textContent=paramsLine(q.params); body.appendChild(pl);
@@ -1006,6 +1009,7 @@ app.get("/", (req, res) => {
           var head=document.createElement("div"); head.className="run-head";
           var b=document.createElement("span"); b.className="badge"+(latest?" latest-b":""); b.textContent=r.policy||"run"; head.appendChild(b);
           if(r.branch){ var bb=document.createElement("span"); bb.className="badge branch-b"; bb.textContent=r.branch; head.appendChild(bb); }
+          if(r.submittedBy){ var sb=document.createElement("span"); sb.className="badge by-b"; sb.textContent=r.submittedBy; head.appendChild(sb); }
           if(r.antagonist){
             var ap=document.createElement("span"); ap.className="badge antag-b"+(r.antagonist.on?"":" off");
             ap.textContent=r.antagonist.on? ("antagonist · seed "+r.antagonist.seed) : "antagonist · off";
@@ -1104,8 +1108,10 @@ app.post("/bench", async (req, res) => {
     req.query.priority != null ? flag(req.query.priority)
     : req.body?.priority != null ? flag(req.body.priority)
     : !wantsAsync;
+  // Who scheduled it (shown in the UI so everyone can see). Defaults by channel.
+  const submittedBy = (req.body?.submittedBy ? String(req.body.submittedBy).slice(0, 40) : "") || (priority ? "pipeline" : "web");
 
-  const item = enqueueRun(params, priority);
+  const item = enqueueRun(params, priority, submittedBy);
 
   if (wantsAsync) {
     const idx = pendingRuns().findIndex((q) => q.id === item.id);
