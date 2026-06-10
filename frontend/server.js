@@ -3,7 +3,7 @@ const fs = require("fs");
 const https = require("https");
 const express = require("express");
 const archiver = require("archiver");
-const { execFile } = require("child_process");
+const { spawn } = require("child_process");
 const { createProxyMiddleware } = require('http-proxy-middleware');
 
 const app = express();
@@ -72,6 +72,15 @@ const requestQueue = new RequestQueue();
 // the queue) so the UI can show a live progress bar. Results themselves are only
 // ever served when the whole run finishes, so the bar never implies partial data.
 let job = null;
+const MAX_LOG_LINES = 80;
+// Append a line to the current job's rolling log tail (shown live in the UI).
+function logLine(line) {
+  if (!job) return;
+  line = line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\s+$/, ""); // strip ANSI + trailing ws
+  if (!line) return;
+  job.log.push(line);
+  if (job.log.length > MAX_LOG_LINES) job.log.splice(0, job.log.length - MAX_LOG_LINES);
+}
 const PHASE_LABELS = {
   checkout: "Checking out & assembling tree",
   build: "Building images",
@@ -82,7 +91,7 @@ const PHASE_LABELS = {
 };
 
 function startJob(params) {
-  job = { phase: "checkout", params, startedAt: Date.now(), endedAt: null, error: null };
+  job = { phase: "checkout", params, startedAt: Date.now(), endedAt: null, error: null, log: [] };
 }
 function jobPhase(phase) {
   if (job) job.phase = phase;
@@ -114,16 +123,32 @@ function logWithTimestamp(...args) {
   console.log(new Date().toISOString(), ...args);
 }
 
-function execFileAsync(command, args, options) {
+// Run a subprocess, streaming its output line-by-line into the job log (so the UI
+// can show what's happening live) while still buffering the full stdout/stderr to
+// return — keeping the same resolve/reject shape callers already depend on.
+function execFileAsync(command, args, options = {}) {
   return new Promise((resolve, reject) => {
-    execFile(command, args, options, (error, stdout, stderr) => {
-      if (error) {
-        error.stdout = stdout;
-        error.stderr = stderr;
-        reject(error);
-        return;
+    const child = spawn(command, args, options);
+    let stdout = "", stderr = "", pending = "";
+    const feed = (text) => {
+      pending += text;
+      let i;
+      while ((i = pending.indexOf("\n")) >= 0) {
+        let line = pending.slice(0, i);
+        pending = pending.slice(i + 1);
+        if (line.includes("\r")) line = line.slice(line.lastIndexOf("\r") + 1); // collapse \r progress
+        logLine(line);
       }
-      resolve({ stdout, stderr });
+    };
+    child.stdout.on("data", (b) => { const t = b.toString(); stdout += t; feed(t); });
+    child.stderr.on("data", (b) => { const t = b.toString(); stderr += t; feed(t); });
+    child.on("error", (err) => { err.stdout = stdout; err.stderr = stderr; reject(err); });
+    child.on("close", (code) => {
+      if (pending) logLine(pending.includes("\r") ? pending.slice(pending.lastIndexOf("\r") + 1) : pending);
+      if (code === 0) { resolve({ stdout, stderr }); return; }
+      const err = new Error(`Command failed: ${command} ${args.join(" ")}\n${stderr}`.trim());
+      err.stdout = stdout; err.stderr = stderr; err.code = code;
+      reject(err);
     });
   });
 }
@@ -195,6 +220,7 @@ async function gitCheckout(commitSha, branch = DEFAULT_BRANCH) {
 async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed }) {
   logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}`);
   logWithTimestamp("Checking out commit...");
+  logLine(`── checkout & assemble tree (${commitSha || branch}) ──`);
   await gitCheckout(commitSha, branch);
 
   const sha = await getCurrentCommitSha();
@@ -203,6 +229,7 @@ async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, dur
   // into the testbed registry, then bench them. Cargo.lock is excluded from
   // --delete because it is gitignored upstream but required by the image build.
   logWithTimestamp(`Syncing tree to ${BENCH_HOST}:${REMOTE_REPO}...`);
+  logLine(`── sync tree to ${BENCH_HOST}:${REMOTE_REPO} ──`);
   await execFileAsync("rsync", [
     "-a", "--delete", "--exclude", ".git", "--exclude", "Cargo.lock",
     "-e", `ssh ${SSH_OPTS.join(" ")}`,
@@ -211,10 +238,12 @@ async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, dur
 
   logWithTimestamp(`Building images :${sha} on ${BENCH_HOST}...`);
   jobPhase("build");
+  logLine(`── build images :${sha} ──`);
   await runRemote("build", "--tag", sha, "--push");
 
   logWithTimestamp(`Running benchmark on ${BENCH_HOST}...`);
   jobPhase("run");
+  logLine("── run benchmark ──");
   try {
     const { stdout } = await runRemote(
       "run", "--policy", policy, "--profile", profile, "--image-tag", sha,
@@ -355,6 +384,7 @@ app.get("/progress", (req, res) => {
     etaSec: terminal ? 0 : Math.max(0, totalSec - elapsedSec),
     params: job.params,
     error: job.error,
+    log: (job.log || []).join("\n"),
   });
 });
 
@@ -423,6 +453,11 @@ app.get("/", (req, res) => {
         background:#fffbeb;border:1px solid #fde68a;color:#92400e}
       .warn.err{background:#fef2f2;border-color:#fecaca;color:#991b1b}
       .warn.ok-warn{background:#f0fdf4;border-color:#bbf7d0;color:#166534}
+      .log{margin:14px 0 0;background:#0b1220;color:#cbd5e1;border:1px solid #1e293b;border-radius:8px;
+        padding:10px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+        font-size:11.5px;line-height:1.5;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+      .log:empty{display:none}
+      .log .hd{color:#7dd3fc}
       #status{margin:4px 0;font-size:14px;min-height:20px}
       #status .ok{color:var(--ok);font-weight:600}
       #status .err{color:var(--err);font-weight:600}
@@ -466,6 +501,7 @@ app.get("/", (req, res) => {
         <div class="bar"><div class="bar-fill" id="bar-fill"></div></div>
         <div class="prog-meta"><span id="phase-label"></span><span id="prog-stats"></span></div>
         <p class="warn" id="prog-warn"></p>
+        <pre class="log" id="prog-log"></pre>
       </section>
 
       <section class="card">
@@ -482,7 +518,7 @@ app.get("/", (req, res) => {
       (function(){
         function $(id){ return document.getElementById(id); }
         var form=$("bench-form"), runBtn=$("run-btn"), card=$("progress-card");
-        var barFill=$("bar-fill"), phaseLabel=$("phase-label"), progStats=$("prog-stats"), progWarn=$("prog-warn");
+        var barFill=$("bar-fill"), phaseLabel=$("phase-label"), progStats=$("prog-stats"), progWarn=$("prog-warn"), progLog=$("prog-log");
         var statusEl=$("status"), tableOut=$("table-output"), showTableBtn=$("show-table"), downloadBtn=$("download-results");
         var stepEls=Array.prototype.slice.call(document.getElementsByClassName("step"));
         var poll=null, running=false, weStarted=false, lastElapsed=0;
@@ -521,6 +557,10 @@ app.get("/", (req, res) => {
           if(p.phase==="error"){ progWarn.textContent="✖ "+(p.error||"Benchmark failed"); progWarn.className="warn err"; }
           else if(p.phase==="done"){ progWarn.textContent="✓ Run complete — results downloaded; table refreshed below."; progWarn.className="warn ok-warn"; }
           else { progWarn.textContent=RUNWARN; progWarn.className="warn"; }
+          if(p.log!=null){
+            var stick = progLog.scrollTop + progLog.clientHeight >= progLog.scrollHeight - 24;
+            if(progLog.textContent !== p.log){ progLog.textContent = p.log; if(stick) progLog.scrollTop = progLog.scrollHeight; }
+          }
         }
         function stopPoll(){ if(poll){ clearInterval(poll); poll=null; } }
         function startPoll(){
@@ -553,7 +593,7 @@ app.get("/", (req, res) => {
         form.addEventListener("submit", function(e){
           e.preventDefault();
           if(running) return;
-          weStarted=true; statusEl.textContent=""; tableOut.textContent="";
+          weStarted=true; statusEl.textContent=""; tableOut.textContent=""; progLog.textContent="";
           card.classList.remove("hidden");
           render({phase:"checkout", label:"Starting…", percent:1, active:true, elapsedSec:0});
           setBusy(true); startPoll();
@@ -609,6 +649,7 @@ app.post(
       const benchmarkOutput = await runBenchmark(params);
 
       jobPhase("collect");
+      logLine("── collect results ──");
       const remotePath = await getLatestResultPath(benchmarkOutput);
       if (!remotePath) {
         finishJob("error", "No benchmark results found");
