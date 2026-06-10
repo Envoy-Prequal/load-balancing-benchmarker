@@ -1,0 +1,7 @@
+*__pycache__
+*.pyc
+/bench/results
+.venv
+.vscode
+.claude
+.DS_Store
