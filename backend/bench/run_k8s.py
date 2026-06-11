@@ -239,13 +239,35 @@ def render_nighthawk(rps, duration):
     )
 
 
-def nighthawk_json(job):
-    """Run the Nighthawk Job and return its result object from the pod logs."""
+def nighthawk_apply(job):
+    """Apply the Nighthawk Job and block until its pod is Running, i.e. the load is
+    about to start. Opening the backend-CPU window here (rather than before apply)
+    excludes pod scheduling/image-pull/container-start from the measured interval, so
+    the utilization is averaged over ~the load window and not diluted by Job startup."""
     kubectl("delete", "job", "nighthawk", "--ignore-not-found")
     kubectl("apply", "-f", "-", input=job)
-    # Nighthawk can exit non-zero (connection-pool drain timeout under load) after it
-    # has already emitted valid result JSON, so wait for the job to FINISH — complete
-    # or failed — and read the logs either way rather than only on success.
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        phase = kubectl(
+            "get",
+            "pods",
+            "-l",
+            "job-name=nighthawk",
+            "-o",
+            "jsonpath={.items[*].status.phase}",
+            capture_output=True,
+        ).stdout
+        if "Running" in phase or "Succeeded" in phase:
+            return
+        time.sleep(1)
+
+
+def nighthawk_collect():
+    """Wait for the Nighthawk Job to FINISH and return its result object from the pod
+    logs. Nighthawk can exit non-zero (connection-pool drain timeout under load) after
+    it has already emitted valid result JSON, so accept complete OR failed and read the
+    logs either way rather than only on success. Polls at 2s so the CPU window closes
+    close to the real load end (the snapshot is taken right after this returns)."""
     deadline = time.monotonic() + 3600
     while time.monotonic() < deadline:
         cond = kubectl(
@@ -258,7 +280,7 @@ def nighthawk_json(job):
         ).stdout
         if "Complete" in cond or "Failed" in cond:
             break
-        time.sleep(5)
+        time.sleep(2)
     logs = kubectl("logs", "job/nighthawk", capture_output=True).stdout
     # Logs merge Nighthawk's stderr (info lines, a protobuf-text bootstrap dump) with
     # the stdout JSON, so scan for the object that actually parses as the result.
@@ -351,12 +373,13 @@ def run(args, job):
                     post("/reset_counters")  # Nighthawk logs, not the ingress counters
                 except OSError:
                     pass
+                nighthawk_apply(job)  # blocks until the load pod is Running
                 cpu0, ant0, clock0 = (
                     backend_cpu_usec(),
                     antagonist_core_sec(),
                     time.monotonic(),
                 )
-                nighthawk = nighthawk_json(job)
+                nighthawk = nighthawk_collect()
                 cpu1, ant1, clock1 = (
                     backend_cpu_usec(),
                     antagonist_core_sec(),
@@ -376,20 +399,20 @@ def run(args, job):
                     0.0,
                 )
                 if cpu0 is not None and cpu1 is not None and pool > 0 and summary["duration_s"] > 0:
-                    # Total service-container CPU from the kubelet's usageCoreNanoSeconds
-                    # counter (the same source `kubectl top` reads), averaged over the
-                    # actual Nighthawk load window (execution_duration), NOT the
-                    # nighthawk_json wall-clock (which includes idle Job startup/teardown
-                    # and halved the number). Each service is pinned to one exclusive core,
-                    # so cores <= pool and pct_alloc <= 100% by construction. The antagonist
-                    # burns inside the service cgroup, so it's counted here (it is real core
-                    # load); its injected share is reported separately rather than
-                    # subtracted — the old subtraction over-/under-shot and produced >100%.
-                    load_s = summary["duration_s"]
-                    cores = (cpu1 - cpu0) / 1e6 / load_s
+                    # Mean service-container CPU over the measured window, from the
+                    # kubelet usageCoreNanoSeconds counter (what `kubectl top` reads). The
+                    # delta accrues over the bracketed interval, so it must be divided by
+                    # that same interval (clock1 - clock0), not the shorter load window --
+                    # the latter inflated it (a 1.25x bracket read 125% of a 100% run). The
+                    # window opens at pod-Running so it excludes Job startup. Each service
+                    # is capped at one core, so pct_alloc <= 100%. The antagonist burns in
+                    # the service cgroup, so it's counted here (real load) and reported
+                    # separately rather than subtracted (the old subtraction over-/under-shot).
+                    window_s = clock1 - clock0
+                    cores = (cpu1 - cpu0) / 1e6 / window_s
                     summary["backend_cpu"] = {
                         "cores": round(cores, 2),
-                        "antagonist_cores": round((ant1 - ant0) / (clock1 - clock0), 2),
+                        "antagonist_cores": round((ant1 - ant0) / window_s, 2),
                         "pct_alloc": round(100 * cores / pool, 1),
                     }
                 if stats:
