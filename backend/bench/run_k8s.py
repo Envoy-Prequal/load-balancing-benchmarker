@@ -372,18 +372,20 @@ def run(args, job):
                     ),
                     0.0,
                 )
-                if cpu0 is not None and cpu1 is not None and pool > 0:
-                    # Utilization is service work over the allocation actually available
-                    # to it: the antagonist burns inside the service cgroup, so its
-                    # (exactly known) injection is subtracted from both sides.
-                    cores = (cpu1 - cpu0) / 1e6 / (clock1 - clock0)
-                    injected = (ant1 - ant0) / (clock1 - clock0)
+                if cpu0 is not None and cpu1 is not None and pool > 0 and summary["duration_s"] > 0:
+                    # Average over the actual Nighthawk load window (execution_duration),
+                    # NOT the nighthawk_json wall-clock: that includes the Job's scheduling,
+                    # pod startup and teardown (~2x the load), during which the backends are
+                    # idle, so dividing by it under-reported utilization ~2x. The antagonist
+                    # burns inside the service cgroup throughout, so its (exactly known)
+                    # injected core-seconds are subtracted from the measured service CPU.
+                    load_s = summary["duration_s"]
+                    antag_cores = (ant1 - ant0) / (clock1 - clock0)
+                    request_cores = ((cpu1 - cpu0) / 1e6 - (ant1 - ant0)) / load_s
                     summary["backend_cpu"] = {
-                        "cores": round(cores, 2),
-                        "antagonist_cores": round(injected, 2),
-                        "pct_alloc": round(
-                            100 * (cores - injected) / (pool - injected), 1
-                        ),
+                        "cores": round(request_cores, 2),
+                        "antagonist_cores": round(antag_cores, 2),
+                        "pct_alloc": round(100 * request_cores / (pool - antag_cores), 1),
                     }
                 if stats:
                     (dest / "envoy_stats.txt").write_text(stats)
