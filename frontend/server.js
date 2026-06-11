@@ -469,25 +469,35 @@ function aggregateRun(dir) {
   }
   const acc = { p50: [], p95: [], p99: [], p999: [] };
   const cpuAcc = [];
-  let totReq = 0, totOk = 0, n = 0;
+  let sent = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, n = 0;
   for (const f of files) {
     let s;
     try { s = JSON.parse(fs.readFileSync(f, "utf-8")); } catch { continue; }
     const lat = s.statistics?.["benchmark_http_client.latency_2xx"]?.percentiles_ms;
     if (lat) for (const p of Object.keys(acc)) if (lat[p] != null) acc[p].push(lat[p]);
     const c = s.counters || {};
-    totReq += c["upstream_rq_total"] || 0;
-    totOk += c["benchmark.http_2xx"] || 0;
+    sent += c["upstream_rq_total"] || 0;            // requests issued (nighthawk's envoy)
+    r2 += c["benchmark.http_2xx"] || 0;
+    r3 += c["benchmark.http_3xx"] || 0;
+    r4 += c["benchmark.http_4xx"] || 0;
+    r5 += c["benchmark.http_5xx"] || 0;
     if (s.backend_cpu?.pct_alloc != null) cpuAcc.push(s.backend_cpu.pct_alloc);
     n++;
   }
   if (!n) return null;
   const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  const responses = r2 + r3 + r4 + r5;
   return {
     reps: n,
     p50: mean(acc.p50), p95: mean(acc.p95), p99: mean(acc.p99), p999: mean(acc.p999),
-    errPct: totReq ? (100 * (totReq - totOk)) / totReq : null,
-    totalReq: totReq,
+    // Real error rate: non-2xx *responses* over responses received. The old
+    // (upstream_rq_total - http_2xx) counted requests still in flight when the test
+    // window closed (≈ rps × mean-latency) as errors, badly inflating it under load.
+    errPct: responses ? (100 * (r4 + r5)) / responses : null,
+    // Requests issued but with no response by window close — an overload/backlog signal,
+    // not an error; surfaced separately so it is not conflated with errPct.
+    incompletePct: sent ? (100 * Math.max(0, sent - responses)) / sent : null,
+    totalReq: sent,
     cpu: mean(cpuAcc),
   };
 }
@@ -1041,6 +1051,7 @@ app.get("/", (req, res) => {
             mw.appendChild(metric("p99",ms(r.p99)));
             mw.appendChild(metric("p99.9",ms(r.p999)));
             mw.appendChild(metric("err",r.errPct==null?"–":r.errPct.toFixed(2)+"%","err"+(r.errPct>1?" bad":"")));
+            if(r.incompletePct!=null && r.incompletePct>=0.1) mw.appendChild(metric("unfin",r.incompletePct.toFixed(1)+"%"));
             mw.appendChild(metric("reps",String(r.reps)));
           } else {
             var none=document.createElement("div"); none.className="ml"; none.textContent="no summary found"; mw.appendChild(none);
