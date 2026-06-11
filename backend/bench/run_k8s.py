@@ -196,7 +196,10 @@ def reset_backends(image_tag):
     )
     kubectl("apply", "-f", "-", input=render_manifest("backend.yaml", image_tag))
     for dep in tiers:
-        kubectl("rollout", "status", f"deploy/{dep}", "--timeout=300s", timeout=360)
+        # 600s, not 300s: all 27 pods restart at once on ~98%-packed nodes, so under
+        # startup contention the slow tier can take >5 min to pass readiness; the old
+        # 300s intermittently dropped runs with a rollout-status timeout.
+        kubectl("rollout", "status", f"deploy/{dep}", "--timeout=600s", timeout=660)
 
 
 @contextmanager
