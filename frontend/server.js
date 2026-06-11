@@ -302,6 +302,7 @@ async function gitCheckout(commitSha, branch = DEFAULT_BRANCH) {
 
   // Drop the previous request's harness overlay
   await execFileAsync("git", ["reset", "--hard"], { cwd: REPO_DIR });
+  await execFileAsync("git", ["clean", "-fd", ...HARNESS_OVERLAY], { cwd: REPO_DIR });
 
   if (commitSha) {
     await execFileAsync("git", ["switch", "--detach", commitSha], { cwd: REPO_DIR });
