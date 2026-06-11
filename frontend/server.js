@@ -665,6 +665,7 @@ app.get("/", (req, res) => {
       @keyframes flow{0%{background-position:0 0}100%{background-position:-200% 0}}
       .prog-meta{display:flex;justify-content:space-between;gap:12px;margin-top:11px;font-size:13px}
       #phase-label{font-weight:600}
+      .prog-params{font-size:13px;font-weight:600;color:var(--ink);margin:0 0 12px;font-variant-numeric:tabular-nums;word-break:break-word}
       #prog-stats{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
       .warn{margin:15px 0 0;padding:10px 12px;border-radius:8px;font-size:13px;
         background:#fffbeb;border:1px solid #fde68a;color:#92400e}
@@ -788,6 +789,7 @@ app.get("/", (req, res) => {
           <div class="step"><div class="dot">3</div><span>Run</span></div>
           <div class="step"><div class="dot">4</div><span>Collect</span></div>
         </div>
+        <div class="prog-params" id="prog-params"></div>
         <div class="bar"><div class="bar-fill" id="bar-fill"></div></div>
         <div class="prog-meta"><span id="phase-label"></span><span id="prog-stats"></span></div>
         <p class="warn" id="prog-warn"></p>
@@ -817,7 +819,7 @@ app.get("/", (req, res) => {
       (function(){
         function $(id){ return document.getElementById(id); }
         var form=$("bench-form"), runBtn=$("run-btn"), card=$("progress-card");
-        var barFill=$("bar-fill"), phaseLabel=$("phase-label"), progStats=$("prog-stats"), progWarn=$("prog-warn"), progLog=$("prog-log");
+        var barFill=$("bar-fill"), phaseLabel=$("phase-label"), progStats=$("prog-stats"), progWarn=$("prog-warn"), progLog=$("prog-log"), progParams=$("prog-params");
         var statusEl=$("status"), resultsEl=$("results"), resultsEnd=$("results-end"), resultsLoading=$("results-loading"), resultsEmpty=$("results-empty"), showTableBtn=$("show-table"), downloadBtn=$("download-results");
         var myCarCard=$("mycar-card"), raceEl=$("race"), carEl=$("car"), mcTitle=$("mc-title"), mcEta=$("mc-eta");
         var queueCard=$("queue-card"), queueList=$("queue-list");
@@ -861,6 +863,15 @@ app.get("/", (req, res) => {
           barFill.style.width=pct+"%";
           barFill.className = p.phase==="error" ? "bar-fill err" : "bar-fill";
           phaseLabel.textContent = (p.submittedBy? p.submittedBy+" · ":"") + (p.label || p.phase || "");
+          if(progParams){
+            var pa=p.params||{}, pp=[];
+            if(pa.policy) pp.push(pa.policy);
+            pp.push(pa.commitSha? pa.commitSha.slice(0,8) : (pa.branch||"main"));
+            if(pa.rps!=null) pp.push(pa.rps+" rps");
+            pp.push((pa.reps||1)+"×"+(pa.duration||60)+"s");
+            pp.push(pa.antagonistSeed!=null? ("antagonist seed "+pa.antagonistSeed) : "no antagonist");
+            progParams.textContent=pp.join("  ·  ");
+          }
           if(p.elapsedSec!=null) lastElapsed=p.elapsedSec;
           var bits=[];
           if(p.elapsedSec!=null) bits.push("elapsed "+fmt(p.elapsedSec));
