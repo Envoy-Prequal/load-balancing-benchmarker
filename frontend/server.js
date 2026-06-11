@@ -468,6 +468,7 @@ function aggregateRun(dir) {
     return null;
   }
   const acc = { p50: [], p95: [], p99: [], p999: [] };
+  const cpuAcc = [];
   let totReq = 0, totOk = 0, n = 0;
   for (const f of files) {
     let s;
@@ -477,6 +478,7 @@ function aggregateRun(dir) {
     const c = s.counters || {};
     totReq += c["upstream_rq_total"] || 0;
     totOk += c["benchmark.http_2xx"] || 0;
+    if (s.backend_cpu?.pct_alloc != null) cpuAcc.push(s.backend_cpu.pct_alloc);
     n++;
   }
   if (!n) return null;
@@ -486,6 +488,7 @@ function aggregateRun(dir) {
     p50: mean(acc.p50), p95: mean(acc.p95), p99: mean(acc.p99), p999: mean(acc.p999),
     errPct: totReq ? (100 * (totReq - totOk)) / totReq : null,
     totalReq: totReq,
+    cpu: mean(cpuAcc),
   };
 }
 
@@ -1021,6 +1024,7 @@ app.get("/", (req, res) => {
           var mw=document.createElement("div"); mw.className="run-metrics";
           if(r.reps){
             if(r.rps!=null) mw.appendChild(metric("rps",String(r.rps)));
+            if(r.cpu!=null) mw.appendChild(metric("cpu",Math.round(r.cpu)+"%"));
             mw.appendChild(metric("p50",ms(r.p50)));
             mw.appendChild(metric("p95",ms(r.p95)));
             mw.appendChild(metric("p99",ms(r.p99)));
