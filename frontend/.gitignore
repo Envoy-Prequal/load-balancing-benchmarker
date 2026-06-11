@@ -1,3 +1,7 @@
-node_modules/
+bench_ed25519
+bench_ed25519.pub
 19b/
 certs/
+node_modules/
+gitlab_deploy_ed25519
+gitlab_deploy_ed25519.pub

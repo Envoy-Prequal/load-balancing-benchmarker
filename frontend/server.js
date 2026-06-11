@@ -3,16 +3,18 @@ const fs = require("fs");
 const https = require("https");
 const express = require("express");
 const archiver = require("archiver");
-const { execFile } = require("child_process");
+const { spawn } = require("child_process");
 const { createProxyMiddleware } = require('http-proxy-middleware');
 
 const app = express();
 
 app.use(
-  '/grafana', 
+  '/grafana',
   createProxyMiddleware({
     target: process.env.GRAFANA_URL || "http://localhost:3000",
-    changeOrigin: true,
+    // Keep the browser's Host header: Grafana's CSRF check rejects requests whose
+    // Origin does not match it ("origin not allowed").
+    changeOrigin: false,
     ws: true,
     pathRewrite: (path, req) => req.originalUrl,
   })
@@ -28,6 +30,23 @@ const CERT_PATH = process.env.CERT_PATH || path.join(process.cwd(), "certs", "fu
 const DEFAULT_PROFILE = "realistic";
 const DEFAULT_POLICY = "prequal";
 const DEFAULT_BRANCH = "main";
+
+// The benchmark executes on the k3s testbed; BENCH_HOST is the ssh destination of its
+// control node (see ssh_config for the host entry and key).
+const BENCH_HOST = process.env.BENCH_HOST || "daisy";
+const SSH_OPTS = ["-o", "BatchMode=yes"];
+const REMOTE_REPO = "bench-ci"; // dedicated tree on the bench host, synced per request
+
+// The harness (orchestration: driver + bench fleet manifests) is a separate internal
+// repo, pinned at HARNESS_REF and overlaid onto the commit under test. Everything else
+// (crates, synthetic service, envoy configs, Dockerfile, monitoring) comes from the
+// commit's own 19b tree. 19b has no dependency on the harness; the harness builds 19b.
+const HARNESS_REPO =
+  process.env.HARNESS_REPO ||
+  "git@gitlab.example.org:team/benchmarkingrepo.git";
+const HARNESS_REF = process.env.HARNESS_REF || "origin/main";
+const HARNESS_REPO_DIR = path.join(process.cwd(), "harness");
+const HARNESS_OVERLAY = ["bench", "deploy"]; // merged onto the 19b checkout (no --delete)
 
 const REPO_DIR = path.join(process.cwd(), "19b");
 const BENCH_DIR = path.join(REPO_DIR, "bench");
@@ -48,6 +67,149 @@ class RequestQueue {
 
 const requestQueue = new RequestQueue();
 
+// --- live job progress -------------------------------------------------------
+// Coarse state of the in-flight benchmark, read by GET /progress (which bypasses
+// the queue) so the UI can show a live progress bar. Results themselves are only
+// ever served when the whole run finishes, so the bar never implies partial data.
+let job = null;
+const MAX_LOG_LINES = 80;
+// Append a line to the current job's rolling log tail (shown live in the UI).
+function logLine(line) {
+  if (!job) return;
+  line = line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\s+$/, ""); // strip ANSI + trailing ws
+  if (!line) return;
+  job.log.push(line);
+  if (job.log.length > MAX_LOG_LINES) job.log.splice(0, job.log.length - MAX_LOG_LINES);
+}
+const PHASE_LABELS = {
+  checkout: "Checking out & assembling tree",
+  build: "Building images",
+  run: "Running benchmark",
+  collect: "Collecting results",
+  done: "Complete",
+  error: "Failed",
+};
+
+function startJob(params, id, submittedBy) {
+  job = { id: id ?? null, submittedBy: submittedBy || null, phase: "checkout", params, startedAt: Date.now(), endedAt: null, error: null, log: [] };
+}
+function jobPhase(phase) {
+  if (job) job.phase = phase;
+}
+function finishJob(phase, error) {
+  if (job) { job.phase = phase; job.endedAt = Date.now(); job.error = error || null; }
+}
+function estimateTotalSec({ reps, duration } = {}) {
+  const r = Number(reps) || 1;
+  const d = Number(duration) || 60;
+  // checkout+build, then per-rep (nighthawk + fresh-fleet reset), then collect.
+  return 150 + r * (d + 180) + 45;
+}
+
+// --- scheduled-run queue -----------------------------------------------------
+// The testbed runs one benchmark at a time. POST /bench appends to this queue and
+// returns immediately; a single worker (pump) drains it in order, so the page can
+// schedule several runs, show them with ETAs (GET /progress), and remove pending
+// ones (DELETE /queue/:id). The run that is currently executing is the live `job`
+// (not in the queue); only not-yet-started runs are removable.
+let nextQueueId = 1;
+// Two FIFO lanes: pipeline (priority) runs drain before UI runs, FIFO within each
+// lane. Two arrays make "pipeline takes priority" structural and enqueue O(1) — no
+// scan-and-insert. Execution order is simply priorityQueue then normalQueue; the
+// only O(n) op is removing an arbitrary id (DELETE /queue/:id), which is inherent.
+const priorityQueue = [];
+const normalQueue = [];
+let draining = false;
+
+// Pending runs in execution order (active run excluded — it is the live `job`).
+function pendingRuns() {
+  return priorityQueue.length ? priorityQueue.concat(normalQueue) : normalQueue;
+}
+
+function enqueueRun(params, priority, submittedBy) {
+  // A completion promise so synchronous callers (the CI pipeline curls /bench and
+  // waits for the result zip) can await the run; async UI callers ignore it.
+  let resolve, reject;
+  const done = new Promise((res, rej) => { resolve = res; reject = rej; });
+  done.catch(() => {}); // async callers don't await — keep it from being "unhandled"
+  const item = { id: nextQueueId++, params, enqueuedAt: Date.now(), priority: !!priority, submittedBy: submittedBy || null, done, resolve, reject };
+  (priority ? priorityQueue : normalQueue).push(item);
+  pump();
+  return item;
+}
+
+async function pump() {
+  if (draining) return;
+  draining = true;
+  try {
+    let item;
+    while ((item = priorityQueue.shift() || normalQueue.shift())) {
+      startJob(item.params, item.id, item.submittedBy);
+      try {
+        const resultPath = await executeRun(item.params);
+        finishJob("done");
+        item.resolve(resultPath);
+      } catch (error) {
+        finishJob("error", error.message);
+        item.reject(error);
+        logWithTimestamp("Scheduled run failed", error);
+      }
+    }
+  } finally {
+    draining = false;
+  }
+}
+
+// Each pending run starts once the active run plus everything ahead of it finish,
+// using the same coarse per-run estimate the progress bar uses.
+function queueView() {
+  let lead = 0;
+  if (job && job.phase !== "done" && job.phase !== "error") {
+    lead = Math.max(0, estimateTotalSec(job.params) - (Date.now() - job.startedAt) / 1000);
+  }
+  return pendingRuns().map((item) => {
+    const dur = estimateTotalSec(item.params);
+    const startInSec = Math.round(lead);
+    lead += dur;
+    return { id: item.id, params: item.params, enqueuedAt: item.enqueuedAt, priority: item.priority, submittedBy: item.submittedBy, startInSec, durSec: Math.round(dur) };
+  });
+}
+
+// Run one benchmark end-to-end and persist its meta.json. Scheduled runs finish
+// asynchronously, so results are served from the results list (not streamed back
+// to the requester); the POST only enqueues.
+async function executeRun(params) {
+  const benchmarkOutput = await runBenchmark(params);
+
+  jobPhase("collect");
+  logLine("── collect results ──");
+  const remotePath = await getLatestResultPath(benchmarkOutput);
+  if (!remotePath) throw new Error("No benchmark results found");
+
+  let latestPath = await pullRemoteResults(remotePath);
+  if (params.policy === "prequal") {
+    logWithTimestamp("Renaming prequal results to include commit sha...");
+    latestPath = await renamePrequalResults(latestPath);
+  }
+
+  // Persist run params so the results UI can show branch/rps/etc. branch is only
+  // meaningful when the run was branch-driven (no explicit sha).
+  try {
+    fs.writeFileSync(
+      path.join(latestPath, "meta.json"),
+      JSON.stringify({
+        policy: params.policy, profile: params.profile, commitSha: params.commitSha,
+        branch: params.commitSha ? null : params.branch,
+        rps: params.rps, reps: params.reps, duration: params.duration,
+        antagonistSeed: params.antagonistSeed, submittedBy: job && job.submittedBy,
+      })
+    );
+  } catch (e) {
+    logWithTimestamp("Failed to write meta.json", e.message);
+  }
+  return latestPath;
+}
+
 function wrapQueued(handler) {
   return (req, res) => {
     requestQueue.enqueue(async () => {
@@ -65,16 +227,32 @@ function logWithTimestamp(...args) {
   console.log(new Date().toISOString(), ...args);
 }
 
-function execFileAsync(command, args, options) {
+// Run a subprocess, streaming its output line-by-line into the job log (so the UI
+// can show what's happening live) while still buffering the full stdout/stderr to
+// return — keeping the same resolve/reject shape callers already depend on.
+function execFileAsync(command, args, options = {}) {
   return new Promise((resolve, reject) => {
-    execFile(command, args, options, (error, stdout, stderr) => {
-      if (error) {
-        error.stdout = stdout;
-        error.stderr = stderr;
-        reject(error);
-        return;
+    const child = spawn(command, args, options);
+    let stdout = "", stderr = "", pending = "";
+    const feed = (text) => {
+      pending += text;
+      let i;
+      while ((i = pending.indexOf("\n")) >= 0) {
+        let line = pending.slice(0, i);
+        pending = pending.slice(i + 1);
+        if (line.includes("\r")) line = line.slice(line.lastIndexOf("\r") + 1); // collapse \r progress
+        logLine(line);
       }
-      resolve({ stdout, stderr });
+    };
+    child.stdout.on("data", (b) => { const t = b.toString(); stdout += t; feed(t); });
+    child.stderr.on("data", (b) => { const t = b.toString(); stderr += t; feed(t); });
+    child.on("error", (err) => { err.stdout = stdout; err.stderr = stderr; reject(err); });
+    child.on("close", (code) => {
+      if (pending) logLine(pending.includes("\r") ? pending.slice(pending.lastIndexOf("\r") + 1) : pending);
+      if (code === 0) { resolve({ stdout, stderr }); return; }
+      const err = new Error(`Command failed: ${command} ${args.join(" ")}\n${stderr}`.trim());
+      err.stdout = stdout; err.stderr = stderr; err.code = code;
+      reject(err);
     });
   });
 }
@@ -88,36 +266,95 @@ async function ensureRepo() {
   if (!fs.existsSync(gitDir)) {
     throw new Error(`Expected git repo at ${REPO_DIR}`);
   }
+}
 
-  await execFileAsync("git", ["fetch", "--tags", "origin"], { cwd: REPO_DIR });
+// Refresh the harness clone to HARNESS_REF (clones it on first use).
+async function ensureHarnessRepo() {
+  if (!fs.existsSync(path.join(HARNESS_REPO_DIR, ".git"))) {
+    await execFileAsync("git", ["clone", HARNESS_REPO, HARNESS_REPO_DIR]);
+  }
+  await execFileAsync(
+    "git",
+    ["fetch", "origin", "--prune", "+refs/heads/*:refs/remotes/origin/*"],
+    { cwd: HARNESS_REPO_DIR }
+  );
+  await execFileAsync("git", ["reset", "--hard"], { cwd: HARNESS_REPO_DIR });
+  await execFileAsync("git", ["checkout", "--detach", HARNESS_REF], { cwd: HARNESS_REPO_DIR });
 }
 
 async function gitCheckout(commitSha, branch = DEFAULT_BRANCH) {
   await ensureRepo();
+  await ensureHarnessRepo();
 
-  // Clean up local history
-  await execFileAsync("git", ["fetch", "origin", "--prune"], { cwd: REPO_DIR });
+  // One fetch per request: GitLab's sshd rate-limits rapid successive connections,
+  // so branches, tags, pruning, and the requested commit share a single connection.
+  // The explicit refspec keeps remote-tracking branches updating — fetching only a
+  // commit sha would silently freeze origin/*.
+  await execFileAsync(
+    "git",
+    [
+      "fetch", "origin", "--tags", "--prune",
+      "+refs/heads/*:refs/remotes/origin/*",
+      ...(commitSha ? [commitSha] : []),
+    ],
+    { cwd: REPO_DIR }
+  );
+
+  // Drop the previous request's harness overlay
+  await execFileAsync("git", ["reset", "--hard"], { cwd: REPO_DIR });
 
   if (commitSha) {
-    // Fetch commit if it's not already present, then check it out in detached HEAD state
-    await execFileAsync("git", ["fetch", "origin", commitSha], { cwd: REPO_DIR });
     await execFileAsync("git", ["switch", "--detach", commitSha], { cwd: REPO_DIR });
-    return;
+  } else {
+    await execFileAsync("git", ["checkout", "-B", branch, `origin/${branch}`], { cwd: REPO_DIR });
   }
 
-  await execFileAsync("git", ["checkout", "-B", branch, `origin/${branch}`], { cwd: REPO_DIR });
+  // Overlay the harness (bench/ + bench fleet manifests) onto the 19b checkout. rsync
+  // merges without --delete, so 19b's own deploy/ (observability) and bench/results
+  // (pulled here) survive; the harness's pinned versions win on same-named paths.
+  for (const sub of HARNESS_OVERLAY) {
+    await execFileAsync("rsync", [
+      "-a",
+      `${path.join(HARNESS_REPO_DIR, sub)}/`,
+      `${path.join(REPO_DIR, sub)}/`,
+    ]);
+  }
 }
 
-async function runBenchmark({ policy, profile, commitSha, branch }) {
+async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed }) {
   logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}`);
   logWithTimestamp("Checking out commit...");
+  logLine(`── checkout & assemble tree (${commitSha || branch}) ──`);
   await gitCheckout(commitSha, branch);
 
-  logWithTimestamp("Running benchmark...");
+  const sha = await getCurrentCommitSha();
+
+  // Sync the checked-out tree to a dedicated remote tree, build sha-tagged images
+  // into the testbed registry, then bench them. Cargo.lock is excluded from
+  // --delete because it is gitignored upstream but required by the image build.
+  logWithTimestamp(`Syncing tree to ${BENCH_HOST}:${REMOTE_REPO}...`);
+  logLine(`── sync tree to ${BENCH_HOST}:${REMOTE_REPO} ──`);
+  await execFileAsync("rsync", [
+    "-a", "--delete", "--exclude", ".git", "--exclude", "Cargo.lock",
+    "-e", `ssh ${SSH_OPTS.join(" ")}`,
+    `${REPO_DIR}/`, `${BENCH_HOST}:${REMOTE_REPO}/`,
+  ]);
+
+  logWithTimestamp(`Building images :${sha} on ${BENCH_HOST}...`);
+  jobPhase("build");
+  logLine(`── build images :${sha} ──`);
+  await runRemote("build", "--tag", sha, "--push");
+
+  logWithTimestamp(`Running benchmark on ${BENCH_HOST}...`);
+  jobPhase("run");
+  logLine("── run benchmark ──");
   try {
-    const { stdout } = await execFileAsync("python",
-      ["bench/run.py", "--extensive", "--policy", policy, "--profile", profile],
-      { cwd: REPO_DIR, }
+    const { stdout } = await runRemote(
+      "run", "--policy", policy, "--profile", profile, "--image-tag", sha,
+      ...(reps ? ["--reps", String(reps)] : []),
+      ...(rps ? ["--rps", String(rps)] : []),
+      ...(duration ? ["--duration", String(duration)] : []),
+      ...(antagonistSeed != null ? ["--antagonist-seed", String(antagonistSeed)] : []),
     );
     return stdout;
   } catch (error) {
@@ -129,9 +366,22 @@ async function runBenchmark({ policy, profile, commitSha, branch }) {
   }
 }
 
+function runRemote(...args) {
+  return execFileAsync("ssh", [
+    ...SSH_OPTS, BENCH_HOST, "python3", "-u", `${REMOTE_REPO}/bench/run_k8s.py`, ...args,
+  ]);
+}
+
+async function pullRemoteResults(remotePath) {
+  logWithTimestamp(`Pulling results from ${BENCH_HOST}:${remotePath}...`);
+  fs.mkdirSync(RESULTS_DIR, { recursive: true });
+  await execFileAsync("scp", [...SSH_OPTS, "-r", `${BENCH_HOST}:${remotePath}`, RESULTS_DIR]);
+  return path.join(RESULTS_DIR, path.basename(remotePath));
+}
+
 async function runComparisonTable() {
   logWithTimestamp("Running comparison table...");
-  const { stdout } = await execFileAsync("python", ["bench/compare.py"], {
+  const { stdout } = await execFileAsync("python3", ["bench/compare.py"], {
     cwd: REPO_DIR,
   });
   return stdout;
@@ -154,12 +404,16 @@ async function renamePrequalResults(latestPath) {
   return targetPath;
 }
 
+const RESULT_MARKERS = ["rep(s) in ", "results in ", "Errored, find error log in "];
+
 async function getLatestResultPath(benchmarkOutput) {
-  const matchLine = benchmarkOutput
-    ?.split(/\r?\n/)
-    .findLast((line) => line.includes("results in ") || line.includes("Errored, find error log in "));
-  return matchLine?.split("results in ")[1]?.trim() ||
-    matchLine?.split("Errored, find error log in ")[1]?.trim();
+  for (const line of (benchmarkOutput?.split(/\r?\n/) || []).reverse()) {
+    const marker = RESULT_MARKERS.find((m) => line.includes(m));
+    if (marker) {
+      return line.split(marker)[1].trim();
+    }
+  }
+  return undefined;
 }
 
 function streamPathAsZip(res, targetPath) {
@@ -185,6 +439,125 @@ function streamPathAsZip(res, targetPath) {
 
   archive.finalize();
 }
+
+// --- structured results listing (readable, paginated UI) ---------------------
+// Result dir names: prequal-<sha>-<profile>-<ts> or <policy>-<profile>-<ts>.
+function parseRunDir(name) {
+  const m = name.match(/^(.*)-(\d{8}T\d{6}Z)$/);
+  const ts = m ? m[2] : null;
+  const parts = (m ? m[1] : name).split("-");
+  let policy = parts[0], sha = null, profile;
+  if (parts.length >= 3 && /^[0-9a-f]{7,40}$/i.test(parts[1])) {
+    sha = parts[1]; profile = parts.slice(2).join("-");
+  } else {
+    profile = parts.slice(1).join("-") || null;
+  }
+  const iso = ts && ts.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, "$1-$2-$3T$4:$5:$6Z");
+  return { policy, sha, profile, isoTime: iso || null };
+}
+
+// Aggregate a run's per-rep summary.json files into mean latency + error rate.
+function aggregateRun(dir) {
+  let files;
+  try {
+    const reps = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && /^rep/.test(e.name))
+      .map((e) => path.join(dir, e.name, "summary.json"));
+    files = reps.length ? reps : [path.join(dir, "summary.json")];
+  } catch {
+    return null;
+  }
+  const acc = { p50: [], p95: [], p99: [], p999: [] };
+  const cpuAcc = [];
+  let sent = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, n = 0;
+  for (const f of files) {
+    let s;
+    try { s = JSON.parse(fs.readFileSync(f, "utf-8")); } catch { continue; }
+    const lat = s.statistics?.["benchmark_http_client.latency_2xx"]?.percentiles_ms;
+    if (lat) for (const p of Object.keys(acc)) if (lat[p] != null) acc[p].push(lat[p]);
+    const c = s.counters || {};
+    sent += c["upstream_rq_total"] || 0;            // requests issued (nighthawk's envoy)
+    r2 += c["benchmark.http_2xx"] || 0;
+    r3 += c["benchmark.http_3xx"] || 0;
+    r4 += c["benchmark.http_4xx"] || 0;
+    r5 += c["benchmark.http_5xx"] || 0;
+    if (s.backend_cpu?.pct_alloc != null) cpuAcc.push(s.backend_cpu.pct_alloc);
+    n++;
+  }
+  if (!n) return null;
+  const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  const responses = r2 + r3 + r4 + r5;
+  return {
+    reps: n,
+    p50: mean(acc.p50), p95: mean(acc.p95), p99: mean(acc.p99), p999: mean(acc.p999),
+    // Real error rate: non-2xx *responses* over responses received. The old
+    // (upstream_rq_total - http_2xx) counted requests still in flight when the test
+    // window closed (≈ rps × mean-latency) as errors, badly inflating it under load.
+    errPct: responses ? (100 * (r4 + r5)) / responses : null,
+    // Requests issued but with no response by window close — an overload/backlog signal,
+    // not an error; surfaced separately so it is not conflated with errPct.
+    incompletePct: sent ? (100 * Math.max(0, sent - responses)) / sent : null,
+    totalReq: sent,
+    cpu: mean(cpuAcc),
+  };
+}
+
+// Aggregate RPS for a run: prefer the recorded meta value, else derive it from a
+// nighthawk.json (requests_per_second x concurrency) so older runs still show it.
+function runRps(dir, metaRps) {
+  if (metaRps != null) return metaRps;
+  let files;
+  try {
+    const reps = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && /^rep/.test(e.name))
+      .map((e) => path.join(dir, e.name, "nighthawk.json"));
+    files = reps.length ? reps : [path.join(dir, "nighthawk.json")];
+  } catch {
+    return null;
+  }
+  const num = (x) => (x && typeof x === "object" ? Number(x.value) : Number(x));
+  for (const f of files) {
+    try {
+      const o = JSON.parse(fs.readFileSync(f, "utf-8")).options || {};
+      const rps = num(o.requests_per_second), c = num(o.concurrency);
+      if (rps && c) return Math.round(rps * c);
+      if (rps) return Math.round(rps);
+    } catch {}
+  }
+  return null;
+}
+
+app.get("/results.json", (req, res) => {
+  try {
+    if (!fs.existsSync(RESULTS_DIR)) return res.json({ total: 0, offset: 0, limit: 0, runs: [] });
+    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 12));
+    const names = fs.readdirSync(RESULTS_DIR, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort((a, b) => {
+        const ta = (a.match(/(\d{8}T\d{6}Z)$/) || [, ""])[1];
+        const tb = (b.match(/(\d{8}T\d{6}Z)$/) || [, ""])[1];
+        return ta > tb ? -1 : ta < tb ? 1 : 0; // newest first
+      });
+    const runs = names.slice(offset, offset + limit).map((name) => {
+      const dir = path.join(RESULTS_DIR, name);
+      let meta = null;
+      try { meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf-8")); } catch {}
+      return {
+        name, ...parseRunDir(name), ...(aggregateRun(dir) || { reps: 0 }),
+        branch: (meta && meta.branch) || null,
+        submittedBy: (meta && meta.submittedBy) || null,
+        rps: runRps(dir, meta && meta.rps),
+        // null = unknown (pre-meta run); else {on, seed} from the recorded params
+        antagonist: meta ? { on: meta.antagonistSeed != null, seed: meta.antagonistSeed ?? null } : null,
+      };
+    });
+    res.json({ total: names.length, offset, limit, runs });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
 
 app.get("/ping", (req, res) => {
   logWithTimestamp("Received ping");
@@ -216,6 +589,33 @@ app.get("/readme", (req, res) => {
   }
 });
 
+// Live progress for the UI. Deliberately NOT queued, so it answers instantly
+// while a benchmark is running.
+app.get("/progress", (req, res) => {
+  const q = queueView();
+  if (!job) return res.json({ active: false, running: false, queue: q });
+  const elapsedSec = Math.round((Date.now() - job.startedAt) / 1000);
+  const terminal = job.phase === "done" || job.phase === "error";
+  const totalSec = estimateTotalSec(job.params);
+  const percent =
+    job.phase === "done" ? 100 : Math.min(99, Math.round((elapsedSec / totalSec) * 100));
+  res.json({
+    active: !terminal,
+    running: !terminal,
+    id: job.id,
+    submittedBy: job.submittedBy,
+    phase: job.phase,
+    label: PHASE_LABELS[job.phase] || job.phase,
+    percent,
+    elapsedSec,
+    etaSec: terminal ? 0 : Math.max(0, totalSec - elapsedSec),
+    params: job.params,
+    error: job.error,
+    log: (job.log || []).join("\n"),
+    queue: q,
+  });
+});
+
 app.get("/", (req, res) => {
   res
     .status(200)
@@ -225,190 +625,551 @@ app.get("/", (req, res) => {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Bench Runner</title>
+    <title>Prequal Bench Runner</title>
     <style>
-      :root {
-        color-scheme: light;
+      :root{
+        --accent:#4f46e5; --accent-2:#6366f1;
+        --bg:#f1f5f9; --card:#ffffff; --ink:#0f172a; --muted:#64748b;
+        --border:#e2e8f0; --ok:#16a34a; --err:#dc2626; --radius:12px;
+        color-scheme:light;
       }
-      body {
-        font-family: Arial, sans-serif;
-        margin: 24px;
-        max-width: 720px;
-      }
-      h1 {
-        font-size: 20px;
-        margin-bottom: 12px;
-      }
-      .field {
-        margin: 12px 0;
-      }
-      label {
-        display: block;
-        font-weight: 600;
-        margin-bottom: 6px;
-      }
-      input {
-        width: 100%;
-        padding: 8px 10px;
-        font-size: 14px;
-      }
-      .row {
-        display: flex;
-        gap: 12px;
-      }
-      .row .field {
-        flex: 1;
-      }
-      button {
-        padding: 10px 14px;
-        font-size: 14px;
-        cursor: pointer;
-      }
-      #status {
-        margin-top: 12px;
-        font-size: 13px;
+      *{box-sizing:border-box}
+      body{margin:0;background:var(--bg);color:var(--ink);line-height:1.45;
+        font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+      header{max-width:880px;margin:0 auto;padding:30px 24px 6px}
+      h1{font-size:23px;margin:0 0 4px;letter-spacing:-.01em}
+      .sub{color:var(--muted);margin:0;font-size:14px}
+      main{max-width:880px;margin:0 auto;padding:16px 24px 56px;display:flex;flex-direction:column;gap:18px}
+      .card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+        padding:20px;box-shadow:0 1px 3px rgba(15,23,42,.05)}
+      .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px}
+      .field label{display:block;font-weight:600;font-size:11px;color:var(--muted);
+        margin-bottom:5px;text-transform:uppercase;letter-spacing:.04em}
+      .field input{width:100%;padding:9px 11px;font-size:14px;border:1px solid var(--border);
+        border-radius:8px;background:#fff;color:var(--ink);transition:border-color .15s,box-shadow .15s}
+      .field input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,70,229,.15)}
+      .field input::placeholder{color:#cbd5e1}
+      .actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px;align-items:center}
+      button,.btn-link{font:inherit;font-size:14px;font-weight:600;padding:10px 16px;border-radius:9px;
+        border:1px solid var(--border);background:#fff;color:var(--ink);cursor:pointer;
+        text-decoration:none;transition:background .15s,opacity .15s,transform .05s}
+      button:hover:not(:disabled),.btn-link:hover{background:#f8fafc}
+      button:active:not(:disabled){transform:translateY(1px)}
+      button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+      button.primary:hover:not(:disabled){background:var(--accent-2)}
+      button:disabled{opacity:.5;cursor:not-allowed}
+      .hidden{display:none!important}
+      .steps{display:flex;gap:8px;margin-bottom:18px}
+      .step{flex:1;display:flex;flex-direction:column;align-items:center;gap:7px;font-size:12px;color:var(--muted)}
+      .step .dot{width:28px;height:28px;border-radius:50%;border:2px solid var(--border);
+        display:flex;align-items:center;justify-content:center;font-weight:700;background:#fff;transition:all .2s}
+      .step.active{color:var(--accent);font-weight:600}
+      .step.active .dot{border-color:var(--accent);color:var(--accent);box-shadow:0 0 0 4px rgba(79,70,229,.12)}
+      .step.done{color:var(--ink)}
+      .step.done .dot{border-color:var(--ok);background:var(--ok);color:#fff}
+      .bar{height:12px;background:var(--border);border-radius:99px;overflow:hidden}
+      .bar-fill{height:100%;width:0;border-radius:99px;transition:width .6s ease;
+        background:linear-gradient(90deg,var(--accent),var(--accent-2));background-size:200% 100%;
+        animation:flow 2s linear infinite}
+      .bar-fill.err{background:var(--err);animation:none}
+      @keyframes flow{0%{background-position:0 0}100%{background-position:-200% 0}}
+      .prog-meta{display:flex;justify-content:space-between;gap:12px;margin-top:11px;font-size:13px}
+      #phase-label{font-weight:600}
+      .prog-params{font-size:13px;font-weight:600;color:var(--ink);margin:0 0 12px;font-variant-numeric:tabular-nums;word-break:break-word}
+      #prog-stats{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+      .warn{margin:15px 0 0;padding:10px 12px;border-radius:8px;font-size:13px;
+        background:#fffbeb;border:1px solid #fde68a;color:#92400e}
+      .warn.err{background:#fef2f2;border-color:#fecaca;color:#991b1b}
+      .warn.ok-warn{background:#f0fdf4;border-color:#bbf7d0;color:#166534}
+      .log{margin:14px 0 0;background:#0b1220;color:#cbd5e1;border:1px solid #1e293b;border-radius:8px;
+        padding:10px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+        font-size:11.5px;line-height:1.5;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+      .log:empty{display:none}
+      .log .hd{color:#7dd3fc}
+      #status{margin:4px 0;font-size:14px;min-height:20px}
+      #status .ok{color:var(--ok);font-weight:600}
+      #status .err{color:var(--err);font-weight:600}
+      #results{margin-top:14px;display:flex;flex-direction:column;gap:10px}
+      .run{border:1px solid var(--border);border-radius:10px;padding:13px 15px;background:#fff}
+      .run.latest{border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,70,229,.10)}
+      .run-head{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:10px}
+      .badge{font-size:11px;font-weight:700;padding:2px 9px;border-radius:99px;background:#eef2ff;color:var(--accent);text-transform:lowercase}
+      .badge.latest-b{background:var(--accent);color:#fff}
+      .badge.branch-b{background:#f1f5f9;color:#475569;text-transform:none;font-weight:600}
+      .badge.antag-b{background:#fef3c7;color:#92400e;text-transform:none;font-weight:600}
+      .badge.antag-b.off{background:#f1f5f9;color:#94a3b8}
+      .run-id{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;color:var(--muted)}
+      .run-time{margin-left:auto;font-size:12px;color:#94a3b8;white-space:nowrap}
+      .run-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(72px,1fr));gap:8px}
+      .metric{background:var(--bg);border-radius:7px;padding:7px 9px;text-align:center}
+      .metric .mv{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums}
+      .metric .ml{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:1px}
+      .metric.err .mv{color:var(--ok)} .metric.err.bad .mv{color:var(--err)}
+      #results-loading,#results-empty{color:var(--muted);font-size:13px;padding:8px 2px}
+      #results-end{height:1px}
+      /* personal car-progress scene (your own scheduled run) */
+      .mycar h2{margin:0 0 10px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+      .race{position:relative;height:56px;border-radius:10px;overflow:hidden;
+        background:linear-gradient(#bfe3ff 0%,#bfe3ff 58%,#86d36f 58%,#5bbb4a 100%)}
+      .race .road{position:absolute;left:0;right:0;top:58%;bottom:0;background:#7c8a99}
+      .race .lane{position:absolute;left:0;right:0;top:76%;height:3px;
+        background:repeating-linear-gradient(90deg,#f8fafc 0 14px,transparent 14px 30px)}
+      .race .finish{position:absolute;right:8px;top:50%;transform:translateY(-50%);font-size:22px;line-height:1;z-index:1}
+      .race .car{position:absolute;left:0;bottom:8px;font-size:26px;line-height:1;
+        transition:left 1.2s ease;will-change:left;z-index:2}
+      .race.queued .car{animation:idle 1.5s ease-in-out infinite}
+      .race.done .car{transition:left .8s ease}
+      @keyframes idle{0%,100%{transform:translateY(0)}50%{transform:translateY(-3px)}}
+      .mycar-meta{display:flex;justify-content:space-between;gap:10px;margin-top:9px;font-size:13px}
+      .mycar-meta .mc-title{font-weight:600}
+      .mycar-meta .mc-eta{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+      /* scheduled-runs queue list */
+      .queue h2{margin:0 0 4px;font-size:15px}
+      .queue .qsub{margin:0 0 12px;color:var(--muted);font-size:13px}
+      .qrow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border:1px solid var(--border);
+        border-radius:10px;padding:10px 12px;margin-bottom:8px;background:#fff}
+      .qrow.prio{border-color:#c7d2fe;background:#f5f7ff}
+      .qrow .qpos{font-weight:700;color:var(--muted);font-variant-numeric:tabular-nums;min-width:18px}
+      .qrow .qbody{flex:1;min-width:150px;display:flex;flex-direction:column;gap:5px}
+      .qrow .qhead{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+      .qrow .qparams{font-size:12.5px;color:var(--muted)}
+      .qrow .qeta{font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+      .badge.prio-b{background:var(--accent);color:#fff;text-transform:none;font-weight:600}
+      .badge.mine-b{background:#dcfce7;color:#166534;text-transform:none;font-weight:600}
+      .badge.by-b{background:#ede9fe;color:#6d28d9;text-transform:none;font-weight:600}
+      .qx{border:1px solid var(--border);background:#fff;color:var(--err);font-size:16px;line-height:1;
+        width:30px;height:30px;padding:0;border-radius:8px;cursor:pointer;flex:none}
+      .qx:hover:not(:disabled){background:#fef2f2;border-color:#fecaca}
+      .qx:disabled{opacity:.5;cursor:not-allowed}
+      @media (max-width:560px){
+        header{padding:20px 16px 4px}
+        main{padding:12px 16px 40px;gap:14px}
+        .card{padding:15px}
+        h1{font-size:20px}
+        .grid{grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
+        #run-btn{width:100%}
+        .actions .btn-link{flex:1;text-align:center}
+        .run{padding:12px}
+        .run-metrics{grid-template-columns:repeat(auto-fit,minmax(60px,1fr))}
+        .run-time{margin-left:0}
+        .prog-meta{flex-wrap:wrap;gap:3px}
+        #prog-stats{white-space:normal}
+        .log{font-size:11px;max-height:180px}
       }
     </style>
   </head>
   <body>
-    <h1>Bench Runner</h1>
-    <form id="bench-form">
-      <div class="row">
-        <div class="field">
-          <label for="policy">Policy</label>
-          <input id="policy" name="policy" value="${DEFAULT_POLICY}" />
+    <header>
+      <h1>Prequal Bench Runner</h1>
+      <p class="sub">Run a k3s load-test on the testbed and pull the results.</p>
+    </header>
+    <main>
+      <section class="card">
+        <form id="bench-form">
+          <div class="grid">
+            <div class="field"><label for="policy">Policy</label><input id="policy" value="${DEFAULT_POLICY}" /></div>
+            <div class="field"><label for="profile">Profile</label><input id="profile" value="${DEFAULT_PROFILE}" /></div>
+            <div class="field"><label for="branch">Branch</label><input id="branch" value="${DEFAULT_BRANCH}" /></div>
+            <div class="field"><label for="commitSha">Commit SHA</label><input id="commitSha" placeholder="optional, overrides branch" /></div>
+            <div class="field"><label for="reps">Reps</label><input id="reps" type="number" min="1" placeholder="1" /></div>
+            <div class="field"><label for="rps">Aggregate RPS</label><input id="rps" type="number" min="1" placeholder="4000" /></div>
+            <div class="field"><label for="duration">Sec / rep</label><input id="duration" type="number" min="1" placeholder="60" /></div>
+            <div class="field"><label for="antagonistSeed">Antagonist seed</label><input id="antagonistSeed" type="number" placeholder="off" /></div>
+          </div>
+          <div class="actions">
+            <button class="primary" type="submit" id="run-btn">Schedule Benchmark</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card mycar hidden" id="mycar-card">
+        <h2>Your scheduled run</h2>
+        <div class="race" id="race">
+          <div class="road"></div><div class="lane"></div>
+          <span class="finish">🏁</span>
+          <span class="car" id="car">🚗</span>
         </div>
-        <div class="field">
-          <label for="profile">Profile</label>
-          <input id="profile" name="profile" value="${DEFAULT_PROFILE}" />
+        <div class="mycar-meta"><span class="mc-title" id="mc-title"></span><span class="mc-eta" id="mc-eta"></span></div>
+      </section>
+
+      <section class="card hidden" id="progress-card">
+        <div class="steps">
+          <div class="step"><div class="dot">1</div><span>Checkout</span></div>
+          <div class="step"><div class="dot">2</div><span>Build</span></div>
+          <div class="step"><div class="dot">3</div><span>Run</span></div>
+          <div class="step"><div class="dot">4</div><span>Collect</span></div>
         </div>
-      </div>
-      <div class="field">
-        <label for="commitSha">Commit SHA (optional)</label>
-        <input id="commitSha" name="commitSha" placeholder="e.g. c736cae1ef4e98df..." />
-      </div>
-      <div class="field">
-        <label for="branch">Branch (used when commit SHA is empty)</label>
-        <input id="branch" name="branch" value="${DEFAULT_BRANCH}" />
-      </div>
-      <div class="row">
-        <button type="submit">Run Benchmark</button>
-        <button type="button" id="download-results">Download All Results</button>
-        <button type="button" id="show-table">Show Results Table</button>
-      </div>
-    </form>
-    <div id="status"></div>
-    <pre id="table-output"></pre>
+        <div class="prog-params" id="prog-params"></div>
+        <div class="bar"><div class="bar-fill" id="bar-fill"></div></div>
+        <div class="prog-meta"><span id="phase-label"></span><span id="prog-stats"></span></div>
+        <p class="warn" id="prog-warn"></p>
+        <pre class="log" id="prog-log"></pre>
+      </section>
+
+      <section class="card queue hidden" id="queue-card">
+        <h2>Scheduled runs</h2>
+        <p class="qsub">Runs execute one at a time. Pipeline runs jump ahead. Remove a pending run with ✕.</p>
+        <div id="queue-list"></div>
+      </section>
+
+      <section class="card">
+        <div class="actions">
+          <button id="show-table">Refresh results</button>
+          <button id="download-results">Download all results</button>
+          <a class="btn-link" href="/grafana" target="_blank" rel="noopener">Open Grafana</a>
+        </div>
+        <div id="status"></div>
+        <div id="results"></div>
+        <div id="results-loading" class="hidden">Loading…</div>
+        <div id="results-empty" class="hidden">No results yet — run a benchmark above.</div>
+        <div id="results-end"></div>
+      </section>
+    </main>
     <script>
-      const form = document.getElementById("bench-form");
-      const downloadResults = document.getElementById("download-results");
-      const showTable = document.getElementById("show-table");
-      const status = document.getElementById("status");
-      const tableOutput = document.getElementById("table-output");
+      (function(){
+        function $(id){ return document.getElementById(id); }
+        var form=$("bench-form"), runBtn=$("run-btn"), card=$("progress-card");
+        var barFill=$("bar-fill"), phaseLabel=$("phase-label"), progStats=$("prog-stats"), progWarn=$("prog-warn"), progLog=$("prog-log"), progParams=$("prog-params");
+        var statusEl=$("status"), resultsEl=$("results"), resultsEnd=$("results-end"), resultsLoading=$("results-loading"), resultsEmpty=$("results-empty"), showTableBtn=$("show-table"), downloadBtn=$("download-results");
+        var myCarCard=$("mycar-card"), raceEl=$("race"), carEl=$("car"), mcTitle=$("mc-title"), mcEta=$("mc-eta");
+        var queueCard=$("queue-card"), queueList=$("queue-list");
+        var stepEls=Array.prototype.slice.call(document.getElementsByClassName("step"));
+        var lastElapsed=0;
+        var RUNWARN="⏳ Benchmark in progress — results appear only when the full run completes (no partial data).";
 
-      function setStatus(message) {
-        status.textContent = message;
-      }
+        function esc(s){ return String(s).replace(/[&<>]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;"}[c];}); }
+        function fmt(s){ s=Math.max(0,Math.round(s||0)); var m=Math.floor(s/60); return m? m+"m "+(s%60)+"s" : s+"s"; }
+        function idxOf(p){ return {checkout:0,build:1,run:2,collect:3,done:4}[p]; }
 
-      function setTable(text) {
-        tableOutput.textContent = text;
-      }
+        // Runs this browser scheduled — a Set for O(1) membership tests, mirrored to
+        // localStorage so a reload still recognises (and animates) your own runs.
+        var MYKEY="prequalMyRuns";
+        var myIds=(function(){ try{ return new Set(JSON.parse(localStorage.getItem(MYKEY)||"[]")); }catch(e){ return new Set(); } })();
+        function saveMine(){ try{ localStorage.setItem(MYKEY, JSON.stringify(Array.from(myIds))); }catch(e){} }
+        function addMine(id){ if(id!=null){ myIds.add(id); saveMine(); } }
+        function dropMine(id){ if(myIds.delete(id)) saveMine(); }
 
-      form.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        setStatus("Starting benchmark...");
+        function refOf(q){ return (q&&q.commitSha) ? q.commitSha : ((q&&q.branch)||"main"); }
+        function paramsLine(q){
+          if(!q) return "";
+          var bits=[];
+          if(q.rps!=null) bits.push(q.rps+" rps");
+          bits.push((q.reps||1)+"×"+(q.duration||60)+"s");
+          bits.push(q.antagonistSeed!=null ? ("antagonist seed "+q.antagonistSeed) : "no antagonist");
+          return bits.join(" · ");
+        }
 
-        const payload = {
-          policy: document.getElementById("policy").value.trim(),
-          profile: document.getElementById("profile").value.trim(),
-          commitSha: document.getElementById("commitSha").value.trim() || null,
-          branch: document.getElementById("branch").value.trim(),
-        };
+        function steps(phase){
+          var idx=idxOf(phase); if(idx===undefined) idx=-1;
+          for(var i=0;i<stepEls.length;i++){
+            stepEls[i].className="step";
+            if(phase==="error") continue;
+            if(i<idx) stepEls[i].className="step done";
+            else if(i===idx) stepEls[i].className="step active";
+          }
+        }
+        function render(p){
+          var pct=(p.percent==null)?0:p.percent;
+          barFill.style.width=pct+"%";
+          barFill.className = p.phase==="error" ? "bar-fill err" : "bar-fill";
+          phaseLabel.textContent = (p.submittedBy? p.submittedBy+" · ":"") + (p.label || p.phase || "");
+          if(progParams){
+            var pa=p.params||{}, pp=[];
+            if(pa.policy) pp.push(pa.policy);
+            pp.push(pa.commitSha? pa.commitSha.slice(0,8) : (pa.branch||"main"));
+            if(pa.rps!=null) pp.push(pa.rps+" rps");
+            pp.push((pa.reps||1)+"×"+(pa.duration||60)+"s");
+            pp.push(pa.antagonistSeed!=null? ("antagonist seed "+pa.antagonistSeed) : "no antagonist");
+            progParams.textContent=pp.join("  ·  ");
+          }
+          if(p.elapsedSec!=null) lastElapsed=p.elapsedSec;
+          var bits=[];
+          if(p.elapsedSec!=null) bits.push("elapsed "+fmt(p.elapsedSec));
+          if(p.active && p.etaSec) bits.push("~"+fmt(p.etaSec)+" left");
+          bits.push(pct+"%");
+          progStats.textContent=bits.join("   ·   ");
+          steps(p.phase);
+          if(p.phase==="error"){ progWarn.textContent="✖ "+(p.error||"Benchmark failed"); progWarn.className="warn err"; }
+          else if(p.phase==="done"){ progWarn.textContent="✓ Run complete — results below."; progWarn.className="warn ok-warn"; }
+          else { progWarn.textContent=RUNWARN; progWarn.className="warn"; }
+          if(p.log!=null){
+            var stick = progLog.scrollTop + progLog.clientHeight >= progLog.scrollHeight - 24;
+            if(progLog.textContent !== p.log){ progLog.textContent = p.log; if(stick) progLog.scrollTop = progLog.scrollHeight; }
+          }
+        }
 
-        try {
-          const response = await fetch("/bench", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(payload),
-          });
+        // --- your own scheduled run: a little car creeping toward the finish ---
+        function setCar(pct){
+          pct=Math.max(0,Math.min(100,pct));
+          carEl.style.left="calc("+pct+"% - "+(0.30*pct).toFixed(1)+"px)"; // keep the car within the lane
+        }
+        var carShownId=null, carDoneTimer=null;
+        function renderMyCar(p){
+          var liveIds=new Set();
+          if(p.running && p.id!=null) liveIds.add(p.id);
+          (p.queue||[]).forEach(function(q){ liveIds.add(q.id); });
 
-          if (!response.ok) {
-            const errorBody = await response.text();
-            setStatus(\`Request failed: \${response.status} \${response.statusText}. \${errorBody}\`);
+          // your front-most run: the active one if it's yours, else the first queued of yours
+          var mine=null, mode=null;
+          if(p.running && myIds.has(p.id)){ mine={id:p.id,params:p.params}; mode="run"; }
+          else { var qq=p.queue||[]; for(var i=0;i<qq.length;i++){ if(myIds.has(qq[i].id)){ mine=qq[i]; mode="queue"; break; } } }
+
+          // forget your runs that are neither active nor pending (finished), keeping the
+          // one we're about to flash as "arrived".
+          var prune=[]; myIds.forEach(function(id){ if(!liveIds.has(id) && !(mine&&id===mine.id)) prune.push(id); });
+
+          if(mine){
+            if(carDoneTimer){ clearTimeout(carDoneTimer); carDoneTimer=null; }
+            carShownId=mine.id;
+            myCarCard.classList.remove("hidden");
+            if(mode==="run"){
+              raceEl.className="race";
+              setCar(p.percent==null?2:Math.max(2,p.percent));
+              mcTitle.textContent="Run #"+mine.id+" · "+(p.label||p.phase||"running");
+              mcEta.textContent=(p.etaSec? "~"+fmt(p.etaSec)+" left · ":"")+(p.percent==null?0:p.percent)+"%";
+            } else {
+              raceEl.className="race queued";
+              setCar(2);
+              mcTitle.textContent="Run #"+mine.id+" · in queue ("+refOf(mine.params)+")";
+              mcEta.textContent="starts in ~"+fmt(mine.startInSec);
+            }
+            prune.forEach(dropMine);
             return;
           }
-
-          const blob = await response.blob();
-          const url = URL.createObjectURL(blob);
-          const link = document.createElement("a");
-          const disposition = response.headers.get("content-disposition") || "results.zip";
-          const match = disposition.match(/filename=\"?([^\";]+)\"?/);
-          link.href = url;
-          link.download = match ? match[1] : "results.zip";
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-          URL.revokeObjectURL(url);
-          setStatus("Benchmark complete. Download started.");
-        } catch (error) {
-          setStatus(\`Request failed: \${error.message}\`);
-        }
-      });
-
-      downloadResults.addEventListener("click", () => {
-        window.location.href = "/results";
-      });
-
-      showTable.addEventListener("click", async () => {
-        setStatus("Loading table...");
-        setTable("");
-
-        try {
-          const response = await fetch("/table");
-          if (!response.ok) {
-            const errorBody = await response.text();
-            setStatus(\`Request failed: \${response.status} \${response.statusText}. \${errorBody}\`);
-            return;
+          if(carShownId!=null && !carDoneTimer){   // your run just finished → drive to the flag
+            var doneId=carShownId; carShownId=null;
+            raceEl.className="race done"; setCar(100);
+            mcTitle.textContent="Run #"+doneId+" · arrived 🏁";
+            mcEta.textContent="results below";
+            carDoneTimer=setTimeout(function(){ myCarCard.classList.add("hidden"); carDoneTimer=null; }, 9000);
           }
-
-          const text = await response.text();
-          setTable(text || "(no results)");
-          setStatus("Table loaded.");
-        } catch (error) {
-          setStatus(\`Request failed: \${error.message}\`);
+          prune.forEach(dropMine);
         }
-      });
+
+        // --- scheduled-runs queue list ---
+        function badge(text,cls){ var b=document.createElement("span"); b.className="badge"+(cls?" "+cls:""); b.textContent=text; return b; }
+        function removeQueued(id,btn){
+          if(btn) btn.disabled=true;
+          fetch("/queue/"+id,{method:"DELETE"}).then(function(r){ return r.json(); }).then(function(){
+            dropMine(id);
+            if(carShownId===id){ carShownId=null; if(carDoneTimer){clearTimeout(carDoneTimer);carDoneTimer=null;} myCarCard.classList.add("hidden"); }
+            tick();
+          }).catch(function(){ if(btn) btn.disabled=false; });
+        }
+        function queueRow(q,pos){
+          var row=document.createElement("div"); row.className="qrow"+(q.priority?" prio":"");
+          var posEl=document.createElement("div"); posEl.className="qpos"; posEl.textContent=pos+"."; row.appendChild(posEl);
+          var body=document.createElement("div"); body.className="qbody";
+          var head=document.createElement("div"); head.className="qhead";
+          head.appendChild(badge(q.params.policy||"run"));
+          head.appendChild(badge(refOf(q.params),"branch-b"));
+          if(q.submittedBy) head.appendChild(badge(q.submittedBy,"by-b"));
+          if(myIds.has(q.id)) head.appendChild(badge("yours","mine-b"));
+          body.appendChild(head);
+          var pl=document.createElement("div"); pl.className="qparams"; pl.textContent=paramsLine(q.params); body.appendChild(pl);
+          row.appendChild(body);
+          var eta=document.createElement("div"); eta.className="qeta"; eta.textContent="~"+fmt(q.startInSec)+" to start"; row.appendChild(eta);
+          var x=document.createElement("button"); x.className="qx"; x.title="Remove from queue"; x.textContent="✕";
+          x.addEventListener("click", function(){ removeQueued(q.id,x); });
+          row.appendChild(x);
+          return row;
+        }
+        function renderQueue(q){
+          queueList.innerHTML="";
+          if(!q || !q.length){ queueCard.classList.add("hidden"); return; }
+          queueCard.classList.remove("hidden");
+          q.forEach(function(item,i){ queueList.appendChild(queueRow(item,i+1)); });
+        }
+
+        // Always-on heartbeat: every open page reflects the shared global state — the
+        // running benchmark, the pending queue, and your own car — all from one poll.
+        var wasActive=false, hideTimer=null, lastActiveId=null;
+        function tick(){
+          fetch("/progress").then(function(r){return r.json();}).then(function(p){
+            if(!p) return;
+            if(p.active){
+              if(hideTimer){ clearTimeout(hideTimer); hideTimer=null; }
+              card.classList.remove("hidden"); render(p);
+              if(lastActiveId!=null && p.id!==lastActiveId) loadResults(true); // a previous run just finished
+              lastActiveId=p.id; wasActive=true;
+            } else {
+              if(wasActive){
+                if(p.phase) render(p);            // final done/error frame
+                loadResults(true);
+                hideTimer=setTimeout(function(){ card.classList.add("hidden"); }, 6000);
+              }
+              lastActiveId=null; wasActive=false;
+            }
+            renderQueue(p.queue||[]);
+            renderMyCar(p);
+          }).catch(function(){});
+        }
+        function payload(){
+          function v(id){ return ($(id).value||"").trim(); }
+          function n(id){ var x=$(id).value; return x===""? null : Number(x); }
+          return { policy:v("policy"), profile:v("profile"), commitSha:v("commitSha")||null, branch:v("branch"),
+            reps:n("reps")||null, rps:n("rps")||null, duration:n("duration")||null,
+            antagonistSeed: $("antagonistSeed").value===""? null : Number($("antagonistSeed").value) };
+        }
+        var rOffset=0, rTotal=null, rLoading=false, rDone=false, PAGE=12;
+        function relTime(iso){
+          if(!iso) return "";
+          var t=Date.parse(iso); if(isNaN(t)) return "";
+          var s=Math.max(0,(Date.now()-t)/1000);
+          if(s<60) return Math.floor(s)+"s ago";
+          if(s<3600) return Math.floor(s/60)+"m ago";
+          if(s<86400) return Math.floor(s/3600)+"h ago";
+          return Math.floor(s/86400)+"d ago";
+        }
+        function ms(v){ return v==null? "–" : (v>=1000? (v/1000).toFixed(2)+"s" : (Math.round(v*10)/10)+"ms"); }
+        function metric(label,val,cls){
+          var d=document.createElement("div"); d.className="metric"+(cls?" "+cls:"");
+          var v=document.createElement("div"); v.className="mv"; v.textContent=val; d.appendChild(v);
+          var l=document.createElement("div"); l.className="ml"; l.textContent=label; d.appendChild(l);
+          return d;
+        }
+        function runCard(r,latest){
+          var card=document.createElement("div"); card.className="run"+(latest?" latest":"");
+          var head=document.createElement("div"); head.className="run-head";
+          var b=document.createElement("span"); b.className="badge"+(latest?" latest-b":""); b.textContent=r.policy||"run"; head.appendChild(b);
+          if(r.branch){ var bb=document.createElement("span"); bb.className="badge branch-b"; bb.textContent=r.branch; head.appendChild(bb); }
+          if(r.submittedBy){ var sb=document.createElement("span"); sb.className="badge by-b"; sb.textContent=r.submittedBy; head.appendChild(sb); }
+          if(r.antagonist){
+            var ap=document.createElement("span"); ap.className="badge antag-b"+(r.antagonist.on?"":" off");
+            ap.textContent=r.antagonist.on? ("antagonist · seed "+r.antagonist.seed) : "antagonist · off";
+            head.appendChild(ap);
+          }
+          var id=document.createElement("span"); id.className="run-id"; id.textContent=(r.sha?r.sha+" · ":"")+(r.profile||""); head.appendChild(id);
+          var tm=document.createElement("span"); tm.className="run-time"; tm.title=r.isoTime||""; tm.textContent=(latest?"latest · ":"")+relTime(r.isoTime); head.appendChild(tm);
+          card.appendChild(head);
+          var mw=document.createElement("div"); mw.className="run-metrics";
+          if(r.reps){
+            if(r.rps!=null) mw.appendChild(metric("rps",String(r.rps)));
+            if(r.cpu!=null) mw.appendChild(metric("cpu",Math.round(r.cpu)+"%"));
+            mw.appendChild(metric("p50",ms(r.p50)));
+            mw.appendChild(metric("p95",ms(r.p95)));
+            mw.appendChild(metric("p99",ms(r.p99)));
+            mw.appendChild(metric("p99.9",ms(r.p999)));
+            mw.appendChild(metric("err",r.errPct==null?"–":r.errPct.toFixed(2)+"%","err"+(r.errPct>1?" bad":"")));
+            if(r.incompletePct!=null && r.incompletePct>=0.1) mw.appendChild(metric("unfin",r.incompletePct.toFixed(1)+"%"));
+            mw.appendChild(metric("reps",String(r.reps)));
+          } else {
+            var none=document.createElement("div"); none.className="ml"; none.textContent="no summary found"; mw.appendChild(none);
+          }
+          card.appendChild(mw);
+          return card;
+        }
+        function loadResults(reset){
+          if(rLoading) return;
+          if(reset){ rOffset=0; rTotal=null; rDone=false; resultsEl.innerHTML=""; resultsEmpty.classList.add("hidden"); }
+          if(rDone) return;
+          rLoading=true; resultsLoading.classList.remove("hidden");
+          fetch("/results.json?offset="+rOffset+"&limit="+PAGE).then(function(r){return r.json();}).then(function(d){
+            rTotal=d.total||0;
+            (d.runs||[]).forEach(function(r,i){ resultsEl.appendChild(runCard(r, rOffset===0 && i===0)); });
+            rOffset += (d.runs||[]).length;
+            if(!(d.runs||[]).length || rOffset>=rTotal) rDone=true;
+            resultsEmpty.classList.toggle("hidden", rTotal!==0);
+            rLoading=false; resultsLoading.classList.add("hidden");
+            if(!rDone && sentinelVisible()) loadResults(false); // keep filling short pages
+          }).catch(function(){ rLoading=false; resultsLoading.classList.add("hidden"); });
+        }
+        function sentinelVisible(){ var r=resultsEnd.getBoundingClientRect(); return r.top < (window.innerHeight||document.documentElement.clientHeight)+300; }
+
+        // Schedule a run: enqueue (async=1) and return immediately, so you can keep
+        // queueing while others run. The result appears in the list when it finishes.
+        form.addEventListener("submit", function(e){
+          e.preventDefault();
+          statusEl.textContent="";
+          runBtn.disabled=true;
+          fetch("/bench?async=1",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload())})
+          .then(function(resp){ return resp.json().then(function(d){ if(!resp.ok) throw new Error((d&&d.error)||(resp.status+" "+resp.statusText)); return d; }); })
+          .then(function(d){
+            addMine(d.id);
+            statusEl.innerHTML='<span class="ok">✓ Scheduled run #'+d.id+(d.ahead? " · "+d.ahead+" run"+(d.ahead>1?"s":"")+" ahead":" · starting now")+'</span>';
+            tick(); setTimeout(tick, 800);
+          })
+          .catch(function(err){ statusEl.innerHTML='<span class="err">✖ '+esc(err.message)+'</span>'; })
+          .then(function(){ runBtn.disabled=false; });
+        });
+
+        showTableBtn.addEventListener("click", function(){ loadResults(true); });
+        downloadBtn.addEventListener("click", function(){ window.location.href="/results"; });
+
+        // Lazy-load older results as the bottom sentinel scrolls into view.
+        if("IntersectionObserver" in window){
+          new IntersectionObserver(function(es){ if(es[0].isIntersecting) loadResults(false); }, { rootMargin: "300px" }).observe(resultsEnd);
+        } else {
+          window.addEventListener("scroll", function(){ if(sentinelVisible()) loadResults(false); });
+        }
+        loadResults(true);
+
+        // Live shared progress for every open page — poll the global job state forever.
+        setInterval(tick, 2500); tick();
+      })();
     </script>
   </body>
 </html>`);
 });
 
-app.post(
-  "/bench",
-  wrapQueued(async (req, res) => {
-    const policy = req.body?.policy || DEFAULT_POLICY;
-    const profile = req.body?.profile || DEFAULT_PROFILE;
-    const commitSha = req.body?.commitSha || null;
-    const branch = req.body?.branch || DEFAULT_BRANCH;
+app.post("/bench", async (req, res) => {
+  const params = {
+    policy: req.body?.policy || DEFAULT_POLICY,
+    profile: req.body?.profile || DEFAULT_PROFILE,
+    commitSha: req.body?.commitSha || null,
+    branch: req.body?.branch || DEFAULT_BRANCH,
+    reps: req.body?.reps || null,
+    rps: req.body?.rps || null,
+    duration: req.body?.duration || null,
+    antagonistSeed: req.body?.antagonistSeed ?? null,
+  };
 
-    const benchmarkOutput = await runBenchmark({ policy, profile, commitSha, branch });
+  // async=1 (the web UI) enqueues and returns 202 immediately. The default is a
+  // synchronous run that holds the connection and streams the result zip back —
+  // the contract the CI pipeline relies on (curl … -o response.zip). Sync
+  // (pipeline) runs default to priority so they jump ahead of pending UI runs.
+  const flag = (v) => v === "1" || v === "true" || v === true;
+  const wantsAsync = flag(req.query.async) || flag(req.body?.async);
+  const priority =
+    req.query.priority != null ? flag(req.query.priority)
+    : req.body?.priority != null ? flag(req.body.priority)
+    : !wantsAsync;
+  // Who scheduled it (shown in the UI so everyone can see). Defaults by channel.
+  const submittedBy = (req.body?.submittedBy ? String(req.body.submittedBy).slice(0, 40) : "") || (priority ? "pipeline" : "web");
 
-    let latestPath = await getLatestResultPath(benchmarkOutput);
-    if (!latestPath) {
-      res.status(404).json({ error: "No benchmark results found" });
-      return;
+  const item = enqueueRun(params, priority, submittedBy);
+
+  if (wantsAsync) {
+    const idx = pendingRuns().findIndex((q) => q.id === item.id);
+    const activeAhead = job && job.phase !== "done" && job.phase !== "error" && job.id !== item.id ? 1 : 0;
+    res.status(202).json({ id: item.id, queued: true, priority, ahead: (idx < 0 ? 0 : idx) + activeAhead });
+    return;
+  }
+
+  try {
+    const resultPath = await item.done; // resolves when the worker finishes this run
+    streamPathAsZip(res, resultPath);
+  } catch (error) {
+    logWithTimestamp("Synchronous /bench run failed", error);
+    res.status(500).json({ error: error.message, stderr: error.stderr });
+  }
+});
+
+// Remove a still-pending run. The run currently executing is not in the queue and
+// cannot be removed this way.
+app.delete("/queue/:id", (req, res) => {
+  const id = Number(req.params.id);
+  for (const lane of [priorityQueue, normalQueue]) {
+    const i = lane.findIndex((q) => q.id === id);
+    if (i >= 0) {
+      const [removed] = lane.splice(i, 1);
+      removed.reject(new Error("Removed from the queue before it ran."));
+      logWithTimestamp(`Removed queued run #${id} (${removed.params.policy})`);
+      return res.json({ removed: id });
     }
-
-    if (policy === "prequal") {
-      logWithTimestamp("Renaming prequal results to include commit sha...");
-      latestPath = await renamePrequalResults(latestPath);
-    }
-
-    streamPathAsZip(res, latestPath);
-  })
-);
+  }
+  return res.status(404).json({ error: "Not in queue (already running or finished)." });
+});
 
 const server = USE_HTTPS
   ? https.createServer(

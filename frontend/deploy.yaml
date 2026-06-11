@@ -1,0 +1,68 @@
+# Bench server on the testbed's client node, reachable over Tailscale at
+# <node>:30443. The pod drives builds/benches on its own host over ssh (the
+# host's containerd and sudo rules stay outside the cluster), fetches the repo
+# from GitLab with a read-only deploy key, and proxies /grafana to the in-cluster
+# Grafana. Replace benchuser in the SSH User and both host paths with the
+# client-node account. Adjust the home directory and HostName for your node.
+# Set HARNESS_REPO in the container env to the harness Git URL and change
+# gitlab.example.org in the SSH config to the host that accepts the deploy key.
+# One-time setup on the node:
+#   - clone the 19b repo to /home/benchuser/bench-server/19b
+#   - build the image:  sudo nerdctl --namespace k8s.io build -t bench-server:dev .
+#   - create the ssh key secret:
+#       kubectl -n prequal create secret generic bench-ssh \
+#         --from-file=bench_ed25519 --from-file=gitlab_deploy_ed25519
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: bench-ssh-config, namespace: prequal }
+data:
+  config: |
+    Host daisy
+      HostName 10.10.2.5
+      User benchuser
+      IdentityFile /root/.ssh-keys/bench_ed25519
+      IdentitiesOnly yes
+      StrictHostKeyChecking accept-new
+    Host gitlab.example.org
+      IdentityFile /root/.ssh-keys/gitlab_deploy_ed25519
+      IdentitiesOnly yes
+      StrictHostKeyChecking accept-new
+---
+apiVersion: v1
+kind: Service
+metadata: { name: bench-server, namespace: prequal }
+spec:
+  type: NodePort
+  selector: { app: bench-server }
+  ports: [{ port: 8443, nodePort: 30443 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: bench-server, namespace: prequal }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }    # two replicas would race the shared queue and clone
+  selector: { matchLabels: { app: bench-server } }
+  template:
+    metadata: { labels: { app: bench-server } }
+    spec:
+      nodeSelector: { prequal/role: client }
+      volumes:
+        - { name: ssh-config, configMap: { name: bench-ssh-config } }
+        - { name: ssh-key, secret: { secretName: bench-ssh, defaultMode: 0o400 } }
+        - { name: repo, hostPath: { path: /home/benchuser/bench-server/19b, type: Directory } }
+      containers:
+        - name: bench-server
+          image: bench-server:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: HTTPS, value: "false" }
+            - { name: GRAFANA_URL, value: "http://grafana:3000" }
+          ports: [{ containerPort: 8443 }]
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: "1", memory: 1Gi }
+          volumeMounts:
+            - { name: ssh-config, mountPath: /root/.ssh/config, subPath: config }
+            - { name: ssh-key, mountPath: /root/.ssh-keys }
+            - { name: repo, mountPath: /srv/19b }
