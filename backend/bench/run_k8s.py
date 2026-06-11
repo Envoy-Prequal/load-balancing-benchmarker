@@ -379,12 +379,13 @@ def run(args, job):
                     antagonist_core_sec(),
                     time.monotonic(),
                 )
-                nighthawk = nighthawk_collect()
+                time.sleep(args.duration)  # close the window at load end, not Job end
                 cpu1, ant1, clock1 = (
                     backend_cpu_usec(),
                     antagonist_core_sec(),
                     time.monotonic(),
                 )
+                nighthawk = nighthawk_collect()  # drains the backlog; counters already taken
                 try:  # the rep's ingress counters; reset above, snapshotted after
                     stats = get("/stats", timeout=10)
                 except OSError:
@@ -399,15 +400,15 @@ def run(args, job):
                     0.0,
                 )
                 if cpu0 is not None and cpu1 is not None and pool > 0 and summary["duration_s"] > 0:
-                    # Mean service-container CPU over the measured window, from the
+                    # Mean service-container CPU during the offered-load window, from the
                     # kubelet usageCoreNanoSeconds counter (what `kubectl top` reads). The
-                    # delta accrues over the bracketed interval, so it must be divided by
-                    # that same interval (clock1 - clock0), not the shorter load window --
-                    # the latter inflated it (a 1.25x bracket read 125% of a 100% run). The
-                    # window opens at pod-Running so it excludes Job startup. Each service
-                    # is capped at one core, so pct_alloc <= 100%. The antagonist burns in
-                    # the service cgroup, so it's counted here (real load) and reported
-                    # separately rather than subtracted (the old subtraction over-/under-shot).
+                    # snapshots bracket exactly the load: cpu0 at load start, cpu1 after
+                    # sleeping the load duration -- NOT at Job completion, which lags load
+                    # end by ~3x while Nighthawk drains the backend's backlog. Averaging
+                    # over that idle tail diluted a saturated fleet to ~38% of alloc.
+                    # Divided by the measured interval (~= duration). Each service is capped
+                    # at one core, so pct_alloc <= 100%. The antagonist burns in the service
+                    # cgroup, so it's counted here (real load) and reported separately.
                     window_s = clock1 - clock0
                     cores = (cpu1 - cpu0) / 1e6 / window_s
                     summary["backend_cpu"] = {
