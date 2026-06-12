@@ -16,7 +16,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: backend-fast, namespace: prequal }
 spec:
-  replicas: 14
+  replicas: 11
   selector: { matchLabels: { app: prequal-backend, tier: fast } }
   template:
     metadata: { labels: { app: prequal-backend, tier: fast } }
@@ -59,7 +59,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: backend-medium, namespace: prequal }
 spec:
-  replicas: 8
+  replicas: 6
   selector: { matchLabels: { app: prequal-backend, tier: medium } }
   template:
     metadata: { labels: { app: prequal-backend, tier: medium } }
@@ -102,7 +102,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: backend-slow, namespace: prequal }
 spec:
-  replicas: 5
+  replicas: 4
   selector: { matchLabels: { app: prequal-backend, tier: slow } }
   template:
     metadata: { labels: { app: prequal-backend, tier: slow } }
