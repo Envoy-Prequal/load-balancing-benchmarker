@@ -44,7 +44,9 @@ const REMOTE_REPO = "bench-ci"; // dedicated tree on the bench host, synced per 
 const HARNESS_REPO =
   process.env.HARNESS_REPO ||
   "git@gitlab.example.org:team/benchmarkingrepo.git";
-const HARNESS_REF = process.env.HARNESS_REF || "origin/main";
+// Unspecified harness ref always resolves to main HEAD (freshly fetched per run);
+// override per-run with the `harnessRef` field.
+const HARNESS_REF = "origin/main";
 const HARNESS_REPO_DIR = path.join(process.cwd(), "harness");
 const HARNESS_OVERLAY = ["bench", "deploy"]; // merged onto the 19b checkout (no --delete)
 
@@ -202,6 +204,7 @@ async function executeRun(params) {
         branch: params.commitSha ? null : params.branch,
         rps: params.rps, reps: params.reps, duration: params.duration,
         antagonistSeed: params.antagonistSeed, submittedBy: job && job.submittedBy,
+        harnessRef: params.harnessRef || null,
       })
     );
   } catch (e) {
@@ -268,8 +271,8 @@ async function ensureRepo() {
   }
 }
 
-// Refresh the harness clone to HARNESS_REF (clones it on first use).
-async function ensureHarnessRepo() {
+// Refresh the harness clone to `ref` (default HARNESS_REF); clones it on first use.
+async function ensureHarnessRepo(ref = HARNESS_REF) {
   if (!fs.existsSync(path.join(HARNESS_REPO_DIR, ".git"))) {
     await execFileAsync("git", ["clone", HARNESS_REPO, HARNESS_REPO_DIR]);
   }
@@ -279,12 +282,12 @@ async function ensureHarnessRepo() {
     { cwd: HARNESS_REPO_DIR }
   );
   await execFileAsync("git", ["reset", "--hard"], { cwd: HARNESS_REPO_DIR });
-  await execFileAsync("git", ["checkout", "--detach", HARNESS_REF], { cwd: HARNESS_REPO_DIR });
+  await execFileAsync("git", ["checkout", "--detach", ref], { cwd: HARNESS_REPO_DIR });
 }
 
-async function gitCheckout(commitSha, branch = DEFAULT_BRANCH) {
+async function gitCheckout(commitSha, branch = DEFAULT_BRANCH, harnessRef) {
   await ensureRepo();
-  await ensureHarnessRepo();
+  await ensureHarnessRepo(harnessRef || HARNESS_REF);
 
   // One fetch per request: GitLab's sshd rate-limits rapid successive connections,
   // so branches, tags, pruning, and the requested commit share a single connection.
@@ -322,11 +325,11 @@ async function gitCheckout(commitSha, branch = DEFAULT_BRANCH) {
   }
 }
 
-async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed }) {
-  logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}`);
+async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed, harnessRef }) {
+  logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}, harnessRef=${harnessRef || HARNESS_REF}`);
   logWithTimestamp("Checking out commit...");
-  logLine(`── checkout & assemble tree (${commitSha || branch}) ──`);
-  await gitCheckout(commitSha, branch);
+  logLine(`── checkout & assemble tree (${commitSha || branch} @ harness ${harnessRef || HARNESS_REF}) ──`);
+  await gitCheckout(commitSha, branch, harnessRef);
 
   const sha = await getCurrentCommitSha();
 
@@ -776,6 +779,7 @@ app.get("/", (req, res) => {
             <div class="field"><label for="rps">Aggregate RPS</label><input id="rps" type="number" min="1" placeholder="4000" /></div>
             <div class="field"><label for="duration">Sec / rep</label><input id="duration" type="number" min="1" placeholder="60" /></div>
             <div class="field"><label for="antagonistSeed">Antagonist seed</label><input id="antagonistSeed" type="number" placeholder="off" /></div>
+            <div class="field"><label for="harnessRef">Harness ref</label><input id="harnessRef" placeholder="origin/main (default)" /></div>
           </div>
           <div class="actions">
             <button class="primary" type="submit" id="run-btn">Schedule Benchmark</button>
@@ -1010,7 +1014,8 @@ app.get("/", (req, res) => {
           function n(id){ var x=$(id).value; return x===""? null : Number(x); }
           return { policy:v("policy"), profile:v("profile"), commitSha:v("commitSha")||null, branch:v("branch"),
             reps:n("reps")||null, rps:n("rps")||null, duration:n("duration")||null,
-            antagonistSeed: $("antagonistSeed").value===""? null : Number($("antagonistSeed").value) };
+            antagonistSeed: $("antagonistSeed").value===""? null : Number($("antagonistSeed").value),
+            harnessRef: v("harnessRef")||null };
         }
         var rOffset=0, rTotal=null, rLoading=false, rDone=false, PAGE=12;
         function relTime(iso){
@@ -1123,6 +1128,7 @@ app.post("/bench", async (req, res) => {
     rps: req.body?.rps || null,
     duration: req.body?.duration || null,
     antagonistSeed: req.body?.antagonistSeed ?? null,
+    harnessRef: req.body?.harnessRef || null, // per-run harness branch; null => HARNESS_REF
   };
 
   // async=1 (the web UI) enqueues and returns 202 immediately. The default is a
