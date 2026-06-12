@@ -146,15 +146,16 @@ async function pump() {
   try {
     let item;
     while ((item = priorityQueue.shift() || normalQueue.shift())) {
+      cancelRequested = false;
       startJob(item.params, item.id, item.submittedBy);
       try {
         const resultPath = await executeRun(item.params);
         finishJob("done");
         item.resolve(resultPath);
       } catch (error) {
-        finishJob("error", error.message);
+        finishJob("error", cancelRequested ? "Cancelled by user" : error.message);
         item.reject(error);
-        logWithTimestamp("Scheduled run failed", error);
+        logWithTimestamp(cancelRequested ? "Run cancelled by user" : "Scheduled run failed", error);
       }
     }
   } finally {
@@ -240,9 +241,12 @@ function logWithTimestamp(...args) {
 // Run a subprocess, streaming its output line-by-line into the job log (so the UI
 // can show what's happening live) while still buffering the full stdout/stderr to
 // return — keeping the same resolve/reject shape callers already depend on.
+let currentChild = null;     // in-flight subprocess (killed by POST /cancel)
+let cancelRequested = false; // set by /cancel so the worker labels the failure
 function execFileAsync(command, args, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, options);
+    currentChild = child;
     let stdout = "", stderr = "", pending = "";
     const feed = (text) => {
       pending += text;
@@ -256,8 +260,9 @@ function execFileAsync(command, args, options = {}) {
     };
     child.stdout.on("data", (b) => { const t = b.toString(); stdout += t; feed(t); });
     child.stderr.on("data", (b) => { const t = b.toString(); stderr += t; feed(t); });
-    child.on("error", (err) => { err.stdout = stdout; err.stderr = stderr; reject(err); });
+    child.on("error", (err) => { if (currentChild === child) currentChild = null; err.stdout = stdout; err.stderr = stderr; reject(err); });
     child.on("close", (code) => {
+      if (currentChild === child) currentChild = null;
       if (pending) logLine(pending.includes("\r") ? pending.slice(pending.lastIndexOf("\r") + 1) : pending);
       if (code === 0) { resolve({ stdout, stderr }); return; }
       const err = new Error(`Command failed: ${command} ${args.join(" ")}\n${stderr}`.trim());
@@ -715,6 +720,11 @@ app.get("/", (req, res) => {
       @keyframes flow{0%{background-position:0 0}100%{background-position:-200% 0}}
       .prog-meta{display:flex;justify-content:space-between;gap:12px;margin-top:11px;font-size:13px}
       #phase-label{font-weight:600}
+      .prog-actions{margin-top:12px}
+      #cancel-run{font-size:12.5px;font-weight:600;padding:7px 13px;border-radius:8px;cursor:pointer;
+        color:var(--err);background:#fff;border:1px solid #fecaca}
+      #cancel-run:hover:not(:disabled){background:#fef2f2}
+      #cancel-run:disabled{opacity:.55;cursor:default}
       .prog-params{font-size:13px;font-weight:600;color:var(--ink);margin:0 0 12px;font-variant-numeric:tabular-nums;word-break:break-word}
       #prog-stats{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
       .warn{margin:15px 0 0;padding:10px 12px;border-radius:8px;font-size:13px;
@@ -851,6 +861,7 @@ app.get("/", (req, res) => {
         <div class="prog-params" id="prog-params"></div>
         <div class="bar"><div class="bar-fill" id="bar-fill"></div></div>
         <div class="prog-meta"><span id="phase-label"></span><span id="prog-stats"></span></div>
+        <div class="prog-actions"><button id="cancel-run" class="hidden" type="button">✕ Cancel run</button></div>
         <p class="warn" id="prog-warn"></p>
         <pre class="log" id="prog-log"></pre>
       </section>
@@ -878,7 +889,14 @@ app.get("/", (req, res) => {
       (function(){
         function $(id){ return document.getElementById(id); }
         var form=$("bench-form"), runBtn=$("run-btn"), card=$("progress-card");
-        var barFill=$("bar-fill"), phaseLabel=$("phase-label"), progStats=$("prog-stats"), progWarn=$("prog-warn"), progLog=$("prog-log"), progParams=$("prog-params");
+        var barFill=$("bar-fill"), phaseLabel=$("phase-label"), progStats=$("prog-stats"), progWarn=$("prog-warn"), progLog=$("prog-log"), progParams=$("prog-params"), cancelBtn=$("cancel-run");
+        cancelBtn.addEventListener("click", function(){
+          if(!confirm("Cancel the running benchmark?")) return;
+          cancelBtn.disabled=true; cancelBtn.textContent="Cancelling…";
+          fetch("/cancel",{method:"POST"}).then(function(r){return r.json();}).catch(function(){}).then(function(){
+            setTimeout(function(){ cancelBtn.disabled=false; cancelBtn.textContent="✕ Cancel run"; tick(); }, 900);
+          });
+        });
         var statusEl=$("status"), resultsEl=$("results"), resultsEnd=$("results-end"), resultsLoading=$("results-loading"), resultsEmpty=$("results-empty"), showTableBtn=$("show-table"), downloadBtn=$("download-results");
         var myCarCard=$("mycar-card"), raceEl=$("race"), carEl=$("car"), mcTitle=$("mc-title"), mcEta=$("mc-eta");
         var queueCard=$("queue-card"), queueList=$("queue-list");
@@ -938,6 +956,7 @@ app.get("/", (req, res) => {
           bits.push(pct+"%");
           progStats.textContent=bits.join("   ·   ");
           steps(p.phase);
+          cancelBtn.classList.toggle("hidden", !p.active);
           if(p.phase==="error"){ progWarn.textContent="✖ "+(p.error||"Benchmark failed"); progWarn.className="warn err"; }
           else if(p.phase==="done"){ progWarn.textContent="✓ Run complete — results below."; progWarn.className="warn ok-warn"; }
           else { progWarn.textContent=RUNWARN; progWarn.className="warn"; }
@@ -1239,6 +1258,34 @@ app.delete("/queue/:id", (req, res) => {
     }
   }
   return res.status(404).json({ error: "Not in queue (already running or finished)." });
+});
+
+// Cancel the run that is currently executing. Kills the local in-flight subprocess
+// so the worker unblocks immediately (any phase: checkout/build/run/collect), then
+// SIGINTs the remote run_k8s so its port-forward and StressChaos tear down cleanly
+// (a hard kill of the local ssh would orphan them), and clears the leftover
+// Nighthawk Job. Returns {cancelled:false} if nothing is running.
+async function cancelActiveRun() {
+  if (!job || job.phase === "done" || job.phase === "error") return false;
+  cancelRequested = true;
+  logLine("── cancel requested by user ──");
+  if (currentChild) { try { currentChild.kill("SIGKILL"); } catch {} }
+  await new Promise((resolve) => {
+    const c = spawn("ssh", [...SSH_OPTS, BENCH_HOST,
+      'pkill -INT -f "run_k8s[.]py run"; sleep 3; ' +
+      'kubectl -n prequal delete job nighthawk --ignore-not-found >/dev/null 2>&1; ' +
+      'fuser -k 9901/tcp >/dev/null 2>&1; true']);
+    c.on("close", resolve); c.on("error", resolve);
+  });
+  return true;
+}
+
+app.post("/cancel", async (req, res) => {
+  try {
+    res.json({ cancelled: await cancelActiveRun() });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 const server = USE_HTTPS
