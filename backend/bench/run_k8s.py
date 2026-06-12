@@ -340,6 +340,47 @@ def antagonist(seed, duration, out_dir):
         )
 
 
+@contextmanager
+def reaper(seed, duration, out_dir):
+    """Drive seeded pod-churn (random backend pod-kills via Chaos Mesh PodChaos)
+    for the span of a rep; no-op without a seed. Same lifecycle contract as
+    antagonist(): started after the fleet is up, SIGTERM runs its own cleanup,
+    and the label delete here is a non-blocking backstop."""
+    if seed is None:
+        yield
+        return
+    with (out_dir / "reaper.log").open("w") as log:
+        proc = subprocess.Popen(
+            [
+                "python3",
+                str(DEPLOY / "chaos" / "reaper.py"),
+                "--seed",
+                str(seed),
+                "--duration",
+                str(duration),
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    try:
+        yield
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        kubectl(
+            "delete",
+            "podchaos",
+            "-l",
+            "reaper=1",
+            "--ignore-not-found",
+            "--wait=false",
+            check=False,
+        )
+
+
 def run(args, job):
     policy, profile, reps = args.policy, args.profile, args.reps
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -368,7 +409,10 @@ def run(args, job):
             reset_backends(args.image_tag)
             pool = backend_pool_cores()
             replicas = wait_fleet(int(pool))
-            with antagonist(args.antagonist_seed, args.duration + 120, dest):
+            with (
+                antagonist(args.antagonist_seed, args.duration + 120, dest),
+                reaper(args.pod_chaos_seed, args.duration + 120, dest),
+            ):
                 try:  # admin calls are best-effort — the result comes from the
                     post("/reset_counters")  # Nighthawk logs, not the ingress counters
                 except OSError:
@@ -447,6 +491,11 @@ def main():
         "--antagonist-seed",
         type=int,
         help="run the seeded CPU antagonist for the span of the reps",
+    )
+    runner.add_argument(
+        "--pod-chaos-seed",
+        type=int,
+        help="run seeded pod-churn (random pod-kills, Chaos Mesh) during the reps",
     )
     sub.add_parser("down", help="delete the namespace")
     args = ap.parse_args()
