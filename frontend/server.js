@@ -1282,6 +1282,13 @@ async function cancelActiveRun() {
   await new Promise((resolve) => {
     const c = spawn("ssh", [...SSH_OPTS, BENCH_HOST,
       'pkill -INT -f "run_k8s[.]py run"; sleep 3; ' +
+      // run_k8s can die via SIGHUP (local ssh kill) before the INT lands, skipping its
+      // finally blocks — reap the chaos children explicitly (SIGTERM runs their own
+      // CR cleanup) and clear their CRs as backstop, or they keep stressing/killing
+      // pods into the NEXT run for up to their --duration.
+      'pkill -TERM -f "chaos/antagonist[.]py"; pkill -TERM -f "chaos/reaper[.]py"; ' +
+      'kubectl -n prequal delete stresschaos -l antagonist=1 --ignore-not-found --wait=false >/dev/null 2>&1; ' +
+      'kubectl -n prequal delete podchaos -l reaper=1 --ignore-not-found --wait=false >/dev/null 2>&1; ' +
       'kubectl -n prequal delete job nighthawk --ignore-not-found >/dev/null 2>&1; ' +
       'fuser -k 9901/tcp >/dev/null 2>&1; true']);
     c.on("close", resolve); c.on("error", resolve);
