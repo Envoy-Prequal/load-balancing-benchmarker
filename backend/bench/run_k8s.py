@@ -41,9 +41,13 @@ def kubectl(*args, **kwargs):
     return sh("kubectl", "-n", NS, *args, **kwargs)
 
 
-def backend_cpu_usec():
-    """Cumulative CPU-microseconds of every backend `service` container, summed via
-    the kubelet Summary API of each backend node; None if unavailable."""
+def backend_cpu_by_pod():
+    """Cumulative CPU-microseconds of every backend `service` container, keyed by
+    pod name, via the kubelet Summary API of each backend node; {} if unavailable.
+    Per-pod keying makes the measurement churn-safe: a summed counter silently
+    loses a killed pod's whole accumulation (its replacement restarts at ~0),
+    which under-counted chaos runs by ~25%."""
+    out = {}
     try:
         nodes = kubectl(
             "get",
@@ -54,7 +58,6 @@ def backend_cpu_usec():
             "jsonpath={.items[*].metadata.name}",
             capture_output=True,
         ).stdout.split()
-        total = 0
         for node in nodes:
             summary = json.loads(
                 kubectl(
@@ -69,18 +72,18 @@ def backend_cpu_usec():
                     continue
                 for container in pod.get("containers", []):
                     if container["name"] == "service":
-                        total += (
+                        out[pod["podRef"]["name"]] = (
                             container.get("cpu", {}).get("usageCoreNanoSeconds", 0)
                             // 1000
                         )
-        return total or None
+        return out
     except (
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,
         ValueError,
         KeyError,
     ):
-        return None
+        return {}
 
 
 def antagonist_core_sec():
@@ -418,18 +421,40 @@ def run(args, job):
                 except OSError:
                     pass
                 nighthawk_apply(job)  # blocks until the load pod is Running
-                cpu0, ant0, clock0 = (
-                    backend_cpu_usec(),
+                cpu_prev, ant0, clock0 = (
+                    backend_cpu_by_pod(),
                     antagonist_core_sec(),
                     time.monotonic(),
                 )
-                time.sleep(args.duration)  # close the window at load end, not Job end
-                cpu1, ant1, clock1 = (
-                    backend_cpu_usec(),
-                    antagonist_core_sec(),
-                    time.monotonic(),
-                )
-                nighthawk = nighthawk_collect()  # drains the backlog; counters already taken
+                # CPU is accumulated as per-pod counter increments sampled every ~15s
+                # over the load window (not two endpoint snapshots): under pod churn a
+                # killed pod's counter vanishes and its replacement restarts at ~0, so
+                # endpoint deltas under-count; per-pod increments lose at most the
+                # victim's final <=15s. New pods count from ~0 (= their in-window use).
+                # Without churn this sums to exactly the old two-snapshot delta.
+                cpu_ok, cpu_acc = bool(cpu_prev), 0
+                t_end = clock0 + args.duration
+                while True:
+                    remaining = t_end - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(15.0, remaining))
+                    cur = backend_cpu_by_pod()
+                    if not cur:
+                        continue  # transient kubelet error; resync on next sample
+                    if cpu_prev:
+                        for pod_name, usec in cur.items():
+                            prev_usec = cpu_prev.get(pod_name)
+                            cpu_acc += (
+                                max(0, usec - prev_usec)
+                                if prev_usec is not None
+                                else usec
+                            )
+                    cpu_prev = cur
+                ant1, clock1 = antagonist_core_sec(), time.monotonic()
+                nighthawk = (
+                    nighthawk_collect()
+                )  # drains the backlog; counters already taken
                 try:  # the rep's ingress counters; reset above, snapshotted after
                     stats = get("/stats", timeout=10)
                 except OSError:
@@ -443,18 +468,17 @@ def run(args, job):
                     ),
                     0.0,
                 )
-                if cpu0 is not None and cpu1 is not None and pool > 0 and summary["duration_s"] > 0:
+                if cpu_ok and pool > 0 and summary["duration_s"] > 0:
                     # Mean service-container CPU during the offered-load window, from the
-                    # kubelet usageCoreNanoSeconds counter (what `kubectl top` reads). The
-                    # snapshots bracket exactly the load: cpu0 at load start, cpu1 after
-                    # sleeping the load duration -- NOT at Job completion, which lags load
-                    # end by ~3x while Nighthawk drains the backend's backlog. Averaging
-                    # over that idle tail diluted a saturated fleet to ~38% of alloc.
-                    # Divided by the measured interval (~= duration). Each service is capped
-                    # at one core, so pct_alloc <= 100%. The antagonist burns in the service
-                    # cgroup, so it's counted here (real load) and reported separately.
+                    # kubelet usageCoreNanoSeconds counter (what `kubectl top` reads),
+                    # accumulated per pod (churn-safe, see the sampling loop). The window
+                    # brackets exactly the load -- NOT Job completion, which lags load end
+                    # by ~3x while Nighthawk drains the backlog (that dilution once read a
+                    # saturated fleet as ~38%). Each service is capped at one core, so
+                    # pct_alloc <= 100%. The antagonist burns in the service cgroup, so
+                    # it's counted here (real load) and reported separately.
                     window_s = clock1 - clock0
-                    cores = (cpu1 - cpu0) / 1e6 / window_s
+                    cores = cpu_acc / 1e6 / window_s
                     summary["backend_cpu"] = {
                         "cores": round(cores, 2),
                         "antagonist_cores": round((ant1 - ant0) / window_s, 2),
