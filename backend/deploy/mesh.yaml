@@ -1,0 +1,320 @@
+# Collapsed sidecar mesh tier (topology=sidecar). Each pod = the same `service` work
+# container as backend.yaml + ONE merged `envoy` (prequal-mesh:dev) playing BOTH roles:
+# caller (:10000, libprequal.so) and responder (:3000/:8080, libprequal_responder.so).
+# So the LB runs on every replica and pays out of the pod's CPU budget, vs the standalone
+# ingress Deployment of reverse-proxy mode.
+#
+# The 14/8/5 fast/medium/slow heterogeneity is preserved but split across the cap labels
+# (one Deployment per tier x cap cell, since a Deployment's pods share template labels):
+#   fast 14 -> a:7 b:7   medium 8 -> a:4 b:4   slow 5 -> a:3 b:2.
+# Every pod carries both `tier` and `cap`; the `cap` label backs the peers-<cap> headless
+# Services the caller role STRICT_DNS-resolves. cap is orthogonal to tier, so each subset
+# spans all three speeds. The per-tier work env mirrors backend.yaml exactly so a sidecar
+# run is the same workload as reverse-proxy. The `service` container is Guaranteed 1 integer
+# CPU (pinned, exclusive core) exactly like backend.yaml; the merged `envoy` runs fractional
+# on the shared cores (its caller+responder CPU is one cgroup — the sidecar tax). The
+# `mesh-envoy` + `prequal` ConfigMaps come from run_k8s.py.
+apiVersion: v1
+kind: Service
+metadata: { name: mesh, namespace: prequal }
+spec:                              # dumb ClusterIP -> kube-proxy L4 RR for the Nighthawk hop
+  selector: { app: prequal-mesh }
+  ports: [{ name: http, port: 10000 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: peers-a, namespace: prequal }
+spec:
+  clusterIP: None                  # headless -> DNS returns every ready cap=a pod IP (STRICT_DNS)
+  selector: { app: prequal-mesh, cap: a }
+  ports: [{ name: data, port: 3000 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: peers-b, namespace: prequal }
+spec:
+  clusterIP: None
+  selector: { app: prequal-mesh, cap: b }
+  ports: [{ name: data, port: 3000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mesh-fast-a, namespace: prequal }
+spec:
+  replicas: 7
+  selector: { matchLabels: { app: prequal-mesh, tier: fast, cap: a } }
+  template:
+    metadata: { labels: { app: prequal-mesh, tier: fast, cap: a } }
+    spec:
+      nodeSelector: { prequal/role: backend }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh, tier: fast, cap: a } }
+      volumes:
+        - { name: envoy, configMap: { name: mesh-envoy } }
+        - { name: prequal, configMap: { name: prequal } }
+      containers:
+        - name: service
+          image: prequal-backend:dev
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/app/dist/app.js"]
+          resources:
+            requests: { cpu: "1", memory: 1Gi }
+            limits: { cpu: "1", memory: 1Gi }
+          env:
+            - { name: WORKER_POOL_SIZE, value: "10" }
+            - { name: HASH_CALCULATIONS, value: "100000" }
+            - { name: HASH_CALCULATIONS_SD, value: "20000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "100" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "20" }
+            - { name: IO_OPERATIONS, value: "2" }
+            - { name: IO_OPERATIONS_SD, value: "1" }
+        - name: envoy
+          image: prequal-mesh:dev
+          imagePullPolicy: IfNotPresent
+          command: ["envoy", "-c", "/etc/envoy/mesh.yaml"]
+          ports: [{ containerPort: 10000 }, { containerPort: 3000 }, { containerPort: 8080 }, { containerPort: 9901 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 3000 }, periodSeconds: 2 }
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - { name: envoy, mountPath: /etc/envoy/mesh.yaml, subPath: mesh.yaml }
+            - { name: prequal, mountPath: /etc/envoy/prequal.json, subPath: prequal.json }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mesh-fast-b, namespace: prequal }
+spec:
+  replicas: 7
+  selector: { matchLabels: { app: prequal-mesh, tier: fast, cap: b } }
+  template:
+    metadata: { labels: { app: prequal-mesh, tier: fast, cap: b } }
+    spec:
+      nodeSelector: { prequal/role: backend }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh, tier: fast, cap: b } }
+      volumes:
+        - { name: envoy, configMap: { name: mesh-envoy } }
+        - { name: prequal, configMap: { name: prequal } }
+      containers:
+        - name: service
+          image: prequal-backend:dev
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/app/dist/app.js"]
+          resources:
+            requests: { cpu: "1", memory: 1Gi }
+            limits: { cpu: "1", memory: 1Gi }
+          env:
+            - { name: WORKER_POOL_SIZE, value: "10" }
+            - { name: HASH_CALCULATIONS, value: "100000" }
+            - { name: HASH_CALCULATIONS_SD, value: "20000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "100" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "20" }
+            - { name: IO_OPERATIONS, value: "2" }
+            - { name: IO_OPERATIONS_SD, value: "1" }
+        - name: envoy
+          image: prequal-mesh:dev
+          imagePullPolicy: IfNotPresent
+          command: ["envoy", "-c", "/etc/envoy/mesh.yaml"]
+          ports: [{ containerPort: 10000 }, { containerPort: 3000 }, { containerPort: 8080 }, { containerPort: 9901 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 3000 }, periodSeconds: 2 }
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - { name: envoy, mountPath: /etc/envoy/mesh.yaml, subPath: mesh.yaml }
+            - { name: prequal, mountPath: /etc/envoy/prequal.json, subPath: prequal.json }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mesh-medium-a, namespace: prequal }
+spec:
+  replicas: 4
+  selector: { matchLabels: { app: prequal-mesh, tier: medium, cap: a } }
+  template:
+    metadata: { labels: { app: prequal-mesh, tier: medium, cap: a } }
+    spec:
+      nodeSelector: { prequal/role: backend }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh, tier: medium, cap: a } }
+      volumes:
+        - { name: envoy, configMap: { name: mesh-envoy } }
+        - { name: prequal, configMap: { name: prequal } }
+      containers:
+        - name: service
+          image: prequal-backend:dev
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/app/dist/app.js"]
+          resources:
+            requests: { cpu: "1", memory: 1Gi }
+            limits: { cpu: "1", memory: 1Gi }
+          env:
+            - { name: WORKER_POOL_SIZE, value: "10" }
+            - { name: HASH_CALCULATIONS, value: "150000" }
+            - { name: HASH_CALCULATIONS_SD, value: "30000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "150" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "30" }
+            - { name: IO_OPERATIONS, value: "3" }
+            - { name: IO_OPERATIONS_SD, value: "1" }
+        - name: envoy
+          image: prequal-mesh:dev
+          imagePullPolicy: IfNotPresent
+          command: ["envoy", "-c", "/etc/envoy/mesh.yaml"]
+          ports: [{ containerPort: 10000 }, { containerPort: 3000 }, { containerPort: 8080 }, { containerPort: 9901 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 3000 }, periodSeconds: 2 }
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - { name: envoy, mountPath: /etc/envoy/mesh.yaml, subPath: mesh.yaml }
+            - { name: prequal, mountPath: /etc/envoy/prequal.json, subPath: prequal.json }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mesh-medium-b, namespace: prequal }
+spec:
+  replicas: 4
+  selector: { matchLabels: { app: prequal-mesh, tier: medium, cap: b } }
+  template:
+    metadata: { labels: { app: prequal-mesh, tier: medium, cap: b } }
+    spec:
+      nodeSelector: { prequal/role: backend }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh, tier: medium, cap: b } }
+      volumes:
+        - { name: envoy, configMap: { name: mesh-envoy } }
+        - { name: prequal, configMap: { name: prequal } }
+      containers:
+        - name: service
+          image: prequal-backend:dev
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/app/dist/app.js"]
+          resources:
+            requests: { cpu: "1", memory: 1Gi }
+            limits: { cpu: "1", memory: 1Gi }
+          env:
+            - { name: WORKER_POOL_SIZE, value: "10" }
+            - { name: HASH_CALCULATIONS, value: "150000" }
+            - { name: HASH_CALCULATIONS_SD, value: "30000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "150" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "30" }
+            - { name: IO_OPERATIONS, value: "3" }
+            - { name: IO_OPERATIONS_SD, value: "1" }
+        - name: envoy
+          image: prequal-mesh:dev
+          imagePullPolicy: IfNotPresent
+          command: ["envoy", "-c", "/etc/envoy/mesh.yaml"]
+          ports: [{ containerPort: 10000 }, { containerPort: 3000 }, { containerPort: 8080 }, { containerPort: 9901 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 3000 }, periodSeconds: 2 }
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - { name: envoy, mountPath: /etc/envoy/mesh.yaml, subPath: mesh.yaml }
+            - { name: prequal, mountPath: /etc/envoy/prequal.json, subPath: prequal.json }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mesh-slow-a, namespace: prequal }
+spec:
+  replicas: 3
+  selector: { matchLabels: { app: prequal-mesh, tier: slow, cap: a } }
+  template:
+    metadata: { labels: { app: prequal-mesh, tier: slow, cap: a } }
+    spec:
+      nodeSelector: { prequal/role: backend }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh, tier: slow, cap: a } }
+      volumes:
+        - { name: envoy, configMap: { name: mesh-envoy } }
+        - { name: prequal, configMap: { name: prequal } }
+      containers:
+        - name: service
+          image: prequal-backend:dev
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/app/dist/app.js"]
+          resources:
+            requests: { cpu: "1", memory: 1Gi }
+            limits: { cpu: "1", memory: 1Gi }
+          env:
+            - { name: WORKER_POOL_SIZE, value: "10" }
+            - { name: HASH_CALCULATIONS, value: "200000" }
+            - { name: HASH_CALCULATIONS_SD, value: "40000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "200" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
+            - { name: IO_OPERATIONS, value: "4" }
+            - { name: IO_OPERATIONS_SD, value: "1" }
+        - name: envoy
+          image: prequal-mesh:dev
+          imagePullPolicy: IfNotPresent
+          command: ["envoy", "-c", "/etc/envoy/mesh.yaml"]
+          ports: [{ containerPort: 10000 }, { containerPort: 3000 }, { containerPort: 8080 }, { containerPort: 9901 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 3000 }, periodSeconds: 2 }
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - { name: envoy, mountPath: /etc/envoy/mesh.yaml, subPath: mesh.yaml }
+            - { name: prequal, mountPath: /etc/envoy/prequal.json, subPath: prequal.json }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mesh-slow-b, namespace: prequal }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: prequal-mesh, tier: slow, cap: b } }
+  template:
+    metadata: { labels: { app: prequal-mesh, tier: slow, cap: b } }
+    spec:
+      nodeSelector: { prequal/role: backend }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh, tier: slow, cap: b } }
+      volumes:
+        - { name: envoy, configMap: { name: mesh-envoy } }
+        - { name: prequal, configMap: { name: prequal } }
+      containers:
+        - name: service
+          image: prequal-backend:dev
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/app/dist/app.js"]
+          resources:
+            requests: { cpu: "1", memory: 1Gi }
+            limits: { cpu: "1", memory: 1Gi }
+          env:
+            - { name: WORKER_POOL_SIZE, value: "10" }
+            - { name: HASH_CALCULATIONS, value: "200000" }
+            - { name: HASH_CALCULATIONS_SD, value: "40000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "200" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
+            - { name: IO_OPERATIONS, value: "4" }
+            - { name: IO_OPERATIONS_SD, value: "1" }
+        - name: envoy
+          image: prequal-mesh:dev
+          imagePullPolicy: IfNotPresent
+          command: ["envoy", "-c", "/etc/envoy/mesh.yaml"]
+          ports: [{ containerPort: 10000 }, { containerPort: 3000 }, { containerPort: 8080 }, { containerPort: 9901 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 3000 }, periodSeconds: 2 }
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - { name: envoy, mountPath: /etc/envoy/mesh.yaml, subPath: mesh.yaml }
+            - { name: prequal, mountPath: /etc/envoy/prequal.json, subPath: prequal.json }

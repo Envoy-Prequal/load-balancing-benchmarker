@@ -23,7 +23,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NS = "prequal"
-SELECTOR = "app=prequal-backend"
+SELECTOR = "app in (prequal-backend,prequal-mesh)"
 MEAN_ON = 30.0  # mean busy dwell (s)
 MEAN_OFF = 90.0  # mean idle dwell (s)  -> duty = ON/(ON+OFF) = 25%
 WORKERS = 1  # stress-ng cpu workers per active pod
