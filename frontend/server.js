@@ -195,7 +195,13 @@ async function executeRun(params) {
   }
 
   // Persist run params so the results UI can show branch/rps/etc. branch is only
-  // meaningful when the run was branch-driven (no explicit sha).
+  // meaningful when the run was branch-driven (no explicit sha). For prequal, also
+  // snapshot the LB tuning (the checked-out prequal.json) so probe_rate/pool_size/etc.
+  // are recorded with the run and don't have to be inferred later.
+  let lbConfig = null;
+  if (params.policy === "prequal") {
+    try { lbConfig = JSON.parse(fs.readFileSync(path.join(REPO_DIR, "envoy", "prequal.json"), "utf-8")); } catch {}
+  }
   try {
     fs.writeFileSync(
       path.join(latestPath, "meta.json"),
@@ -205,6 +211,7 @@ async function executeRun(params) {
         rps: params.rps, reps: params.reps, duration: params.duration,
         antagonistSeed: params.antagonistSeed, submittedBy: job && job.submittedBy,
         harnessRef: params.harnessRef || null,
+        lbConfig,
       })
     );
   } catch (e) {
@@ -531,6 +538,21 @@ function runRps(dir, metaRps) {
   return null;
 }
 
+// prequal LB tuning. Runs record their own lbConfig now; for older runs we infer it
+// from the branch (main and everything unlisted used these defaults; the temp config
+// branches changed exactly one or two knobs).
+const LB_DEFAULTS = { probe_rate: 2, pool_size: 16, max_age_ms: 100, q_rif: 0.75, b_reuse: 2.0, r_remove: 0.5 };
+const LB_BY_BRANCH = {
+  "temp-probe-rate-3": { probe_rate: 3 },
+  "temp-pr3-pool21": { probe_rate: 3, pool_size: 21 },
+  "temp-pool24": { pool_size: 24 },
+  "temp-maxage25": { max_age_ms: 25 },
+  "temp-pool24-maxage25": { pool_size: 24, max_age_ms: 25 },
+};
+function deriveLbConfig(branch) {
+  return { ...LB_DEFAULTS, ...(LB_BY_BRANCH[branch] || {}), inferred: true };
+}
+
 app.get("/results.json", (req, res) => {
   try {
     if (!fs.existsSync(RESULTS_DIR)) return res.json({ total: 0, offset: 0, limit: 0, runs: [] });
@@ -548,13 +570,27 @@ app.get("/results.json", (req, res) => {
       const dir = path.join(RESULTS_DIR, name);
       let meta = null;
       try { meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf-8")); } catch {}
+      const parsed = parseRunDir(name);
+      const policy = (meta && meta.policy) || parsed.policy;
       return {
-        name, ...parseRunDir(name), ...(aggregateRun(dir) || { reps: 0 }),
+        name, ...parsed, ...(aggregateRun(dir) || { reps: 0 }),
         branch: (meta && meta.branch) || null,
         submittedBy: (meta && meta.submittedBy) || null,
         rps: runRps(dir, meta && meta.rps),
         // null = unknown (pre-meta run); else {on, seed} from the recorded params
         antagonist: meta ? { on: meta.antagonistSeed != null, seed: meta.antagonistSeed ?? null } : null,
+        // Full param dump for the expandable details panel. lb is the prequal tuning
+        // (recorded for new runs, inferred from the branch for older ones).
+        params: {
+          policy, profile: (meta && meta.profile) || parsed.profile || null,
+          commitSha: (meta && meta.commitSha) || parsed.sha || null,
+          branch: meta ? meta.branch : null,
+          harnessRef: (meta && meta.harnessRef) || "origin/main",
+          reps: meta && meta.reps, duration: meta && meta.duration,
+          antagonistSeed: meta ? (meta.antagonistSeed ?? null) : null,
+          submittedBy: (meta && meta.submittedBy) || null,
+          lb: policy === "prequal" ? ((meta && meta.lbConfig) || deriveLbConfig(meta && meta.branch)) : null,
+        },
       };
     });
     res.json({ total: names.length, offset, limit, runs });
@@ -709,6 +745,14 @@ app.get("/", (req, res) => {
       .metric .mv{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums}
       .metric .ml{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:1px}
       .metric.err .mv{color:var(--ok)} .metric.err.bad .mv{color:var(--err)}
+      .run-params{margin-top:10px;border-top:1px solid var(--bg);padding-top:8px}
+      .run-params summary{font-size:11px;color:var(--muted);cursor:pointer;text-transform:uppercase;letter-spacing:.04em;list-style:none;user-select:none}
+      .run-params summary::before{content:"▸ ";font-size:9px}
+      .run-params[open] summary::before{content:"▾ "}
+      .pgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:4px 16px;margin-top:8px}
+      .pkv{display:flex;justify-content:space-between;font-size:12px;border-bottom:1px dotted var(--bg);padding:2px 0}
+      .pk{color:var(--muted)} .pv{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:600}
+      .pnote{font-size:10.5px;color:var(--muted);margin-top:6px;font-style:italic}
       #results-loading,#results-empty{color:var(--muted);font-size:13px;padding:8px 2px}
       #results-end{height:1px}
       /* personal car-progress scene (your own scheduled run) */
@@ -1063,6 +1107,25 @@ app.get("/", (req, res) => {
             var none=document.createElement("div"); none.className="ml"; none.textContent="no summary found"; mw.appendChild(none);
           }
           card.appendChild(mw);
+          if(r.params){
+            var det=document.createElement("details"); det.className="run-params";
+            var sum=document.createElement("summary"); sum.textContent="params"; det.appendChild(sum);
+            var grid=document.createElement("div"); grid.className="pgrid";
+            function kv(k,val){ if(val==null||val==="") return; var d=document.createElement("div"); d.className="pkv";
+              var kk=document.createElement("span"); kk.className="pk"; kk.textContent=k;
+              var vv=document.createElement("span"); vv.className="pv"; vv.textContent=val;
+              d.appendChild(kk); d.appendChild(vv); grid.appendChild(d); }
+            var p=r.params, inf=p.lb&&p.lb.inferred?" *":"";
+            kv("policy",p.policy); kv("profile",p.profile);
+            if(p.commitSha) kv("commit",p.commitSha); else kv("branch",p.branch);
+            kv("harness",p.harnessRef); kv("rps",p.rps); kv("reps",p.reps); kv("sec/rep",p.duration);
+            kv("antagonist",p.antagonistSeed==null?"off":("seed "+p.antagonistSeed)); kv("by",p.submittedBy);
+            if(p.lb){ kv("probe_rate",p.lb.probe_rate+inf); kv("pool_size",p.lb.pool_size+inf); kv("max_age_ms",p.lb.max_age_ms+inf);
+              kv("q_rif",p.lb.q_rif); kv("b_reuse",p.lb.b_reuse); kv("r_remove",p.lb.r_remove); }
+            det.appendChild(grid);
+            if(p.lb&&p.lb.inferred){ var note=document.createElement("div"); note.className="pnote"; note.textContent="* LB tuning inferred from branch — not recorded for this run"; det.appendChild(note); }
+            card.appendChild(det);
+          }
           return card;
         }
         function loadResults(reset){
