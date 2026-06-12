@@ -210,7 +210,8 @@ async function executeRun(params) {
         policy: params.policy, profile: params.profile, commitSha: params.commitSha,
         branch: params.commitSha ? null : params.branch,
         rps: params.rps, reps: params.reps, duration: params.duration,
-        antagonistSeed: params.antagonistSeed, submittedBy: job && job.submittedBy,
+        antagonistSeed: params.antagonistSeed, podChaosSeed: params.podChaosSeed ?? null,
+        submittedBy: job && job.submittedBy,
         harnessRef: params.harnessRef || null,
         lbConfig,
       })
@@ -337,7 +338,7 @@ async function gitCheckout(commitSha, branch = DEFAULT_BRANCH, harnessRef) {
   }
 }
 
-async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed, harnessRef }) {
+async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed, podChaosSeed, harnessRef }) {
   logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}, harnessRef=${harnessRef || HARNESS_REF}`);
   logWithTimestamp("Checking out commit...");
   logLine(`── checkout & assemble tree (${commitSha || branch} @ harness ${harnessRef || HARNESS_REF}) ──`);
@@ -371,6 +372,7 @@ async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, dur
       ...(rps ? ["--rps", String(rps)] : []),
       ...(duration ? ["--duration", String(duration)] : []),
       ...(antagonistSeed != null ? ["--antagonist-seed", String(antagonistSeed)] : []),
+      ...(podChaosSeed != null ? ["--pod-chaos-seed", String(podChaosSeed)] : []),
     );
     return stdout;
   } catch (error) {
@@ -593,6 +595,7 @@ app.get("/results.json", (req, res) => {
           harnessRef: (meta && meta.harnessRef) || "origin/main",
           reps: meta && meta.reps, duration: meta && meta.duration,
           antagonistSeed: meta ? (meta.antagonistSeed ?? null) : null,
+          podChaosSeed: meta ? (meta.podChaosSeed ?? null) : null,
           submittedBy: (meta && meta.submittedBy) || null,
           lb: policy === "prequal" ? ((meta && meta.lbConfig) || deriveLbConfig(meta && meta.branch)) : null,
         },
@@ -833,6 +836,7 @@ app.get("/", (req, res) => {
             <div class="field"><label for="rps">Aggregate RPS</label><input id="rps" type="number" min="1" placeholder="4000" /></div>
             <div class="field"><label for="duration">Sec / rep</label><input id="duration" type="number" min="1" placeholder="60" /></div>
             <div class="field"><label for="antagonistSeed">Antagonist seed</label><input id="antagonistSeed" type="number" placeholder="off" /></div>
+            <div class="field"><label for="podChaosSeed">Pod chaos seed</label><input id="podChaosSeed" type="number" placeholder="off" /></div>
             <div class="field"><label for="harnessRef">Harness ref</label><input id="harnessRef" placeholder="origin/main (default)" /></div>
           </div>
           <div class="actions">
@@ -923,6 +927,7 @@ app.get("/", (req, res) => {
           if(q.rps!=null) bits.push(q.rps+" rps");
           bits.push((q.reps||1)+"×"+(q.duration||60)+"s");
           bits.push(q.antagonistSeed!=null ? ("antagonist seed "+q.antagonistSeed) : "no antagonist");
+          if(q.podChaosSeed!=null) bits.push("pod chaos seed "+q.podChaosSeed);
           return bits.join(" · ");
         }
 
@@ -947,6 +952,7 @@ app.get("/", (req, res) => {
             if(pa.rps!=null) pp.push(pa.rps+" rps");
             pp.push((pa.reps||1)+"×"+(pa.duration||60)+"s");
             pp.push(pa.antagonistSeed!=null? ("antagonist seed "+pa.antagonistSeed) : "no antagonist");
+            if(pa.podChaosSeed!=null) pp.push("pod chaos seed "+pa.podChaosSeed);
             progParams.textContent=pp.join("  ·  ");
           }
           if(p.elapsedSec!=null) lastElapsed=p.elapsedSec;
@@ -1078,6 +1084,7 @@ app.get("/", (req, res) => {
           return { policy:v("policy"), profile:v("profile"), commitSha:v("commitSha")||null, branch:v("branch"),
             reps:n("reps")||null, rps:n("rps")||null, duration:n("duration")||null,
             antagonistSeed: $("antagonistSeed").value===""? null : Number($("antagonistSeed").value),
+            podChaosSeed: $("podChaosSeed").value===""? null : Number($("podChaosSeed").value),
             harnessRef: v("harnessRef")||null };
         }
         var rOffset=0, rTotal=null, rLoading=false, rDone=false, PAGE=12;
@@ -1138,7 +1145,8 @@ app.get("/", (req, res) => {
             kv("policy",p.policy); kv("profile",p.profile);
             if(p.commitSha) kv("commit",p.commitSha); else kv("branch",p.branch);
             kv("harness",p.harnessRef); kv("rps",p.rps); kv("reps",p.reps); kv("sec/rep",p.duration);
-            kv("antagonist",p.antagonistSeed==null?"off":("seed "+p.antagonistSeed)); kv("by",p.submittedBy);
+            kv("antagonist",p.antagonistSeed==null?"off":("seed "+p.antagonistSeed));
+            kv("pod chaos",p.podChaosSeed==null?"off":("seed "+p.podChaosSeed)); kv("by",p.submittedBy);
             if(p.lb){ kv("probe_rate",p.lb.probe_rate+inf); kv("pool_size",p.lb.pool_size+inf); kv("max_age_ms",p.lb.max_age_ms+inf);
               kv("q_rif",p.lb.q_rif); kv("b_reuse",p.lb.b_reuse); kv("r_remove",p.lb.r_remove); }
             det.appendChild(grid);
@@ -1210,6 +1218,7 @@ app.post("/bench", async (req, res) => {
     rps: req.body?.rps || null,
     duration: req.body?.duration || null,
     antagonistSeed: req.body?.antagonistSeed ?? null,
+    podChaosSeed: req.body?.podChaosSeed ?? null,
     harnessRef: req.body?.harnessRef || null, // per-run harness branch; null => HARNESS_REF
   };
 
