@@ -20,6 +20,7 @@ spec:
     duration: 60s
     selector:
       namespaces: [prequal]
-      labelSelectors: { app: prequal-backend }
+      expressionSelectors:
+        - { key: app, operator: In, values: [prequal-backend, prequal-mesh] }
     stressors:
       cpu: { workers: 2, load: 100 }

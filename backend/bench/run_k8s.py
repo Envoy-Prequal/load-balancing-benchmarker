@@ -17,7 +17,17 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
-from run import RESULTS, generate_config, get, post, summarize, wait_healthy
+from run import (
+    BENCH,
+    HTTP_FILTERS,
+    POLICIES,
+    RESULTS,
+    generate_config,
+    get,
+    post,
+    summarize,
+    wait_healthy,
+)
 
 NS = "prequal"
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,6 +37,12 @@ TAG = "dev"
 REGISTRY = "10.10.2.5:30500"  # testbed registry (deploy/registry.yaml)
 NIGHTHAWK_CONCURRENCY = 4  # workers; sized to the Job's pinned cores
 PROM_URL = "http://localhost:30090"  # Prometheus NodePort (deploy/monitoring.yaml), reachable on any node
+# Capability subset labels for sidecar mode: each value is a headless Service
+# (peers-<cap>) the caller role STRICT_DNS-resolves, selected by the x-proc-type
+# request header. Orthogonal to the speed tier, so every subset spans fast/medium/slow
+# and within-subset Prequal balancing is exercised. deploy/mesh.yaml labels its pods
+# with these same cap values.
+CAPS = ("a", "b")
 # Backend CPU is read from the kubelet Summary API of each backend node: cumulative
 # per-container counters that stay accurate under load (metrics-server does not) and
 # work across nodes. Every backend `service` container is pinned to one exclusive
@@ -143,13 +159,13 @@ def antagonist_core_sec():
         return 0.0
 
 
-def backend_pool_cores():
-    """One exclusively pinned core per running backend replica."""
+def backend_pool_cores(app="prequal-backend"):
+    """One exclusively pinned core per running `service` replica (backend or mesh)."""
     pods = kubectl(
         "get",
         "pods",
         "-l",
-        "app=prequal-backend",
+        f"app={app}",
         "--field-selector=status.phase=Running",
         "-o",
         "name",
@@ -170,7 +186,12 @@ def build(tag, push):
     sock = "/run/k3s/containerd/containerd.sock"
     repo = f"{REGISTRY}/" if push else ""
     nerdctl = ("sudo", "-n", "nerdctl", "--address", sock, "--namespace", "k8s.io")
-    for target, image in (("ingress", "prequal-envoy"), ("backend", "prequal-backend")):
+    targets = (
+        ("ingress", "prequal-envoy"),
+        ("backend", "prequal-backend"),
+        ("mesh", "prequal-mesh"),  # sidecar: one Envoy co-loading both dynamic modules
+    )
+    for target, image in targets:
         ref = f"{repo}{image}:{tag}"
         # A cold Rust build is minutes, not seconds (sh's 120s default is a fail-fast
         # guard for stalled kubectl/API calls, not for builds). Give build/push their
@@ -211,20 +232,71 @@ def render_ingress_envoy(out_dir, policy):
 def render_manifest(path, tag):
     """Manifests pin :dev; a CI run rewrites the refs to the registry's sha tag."""
     text = (DEPLOY / path).read_text()
-    for image in ("prequal-backend", "prequal-envoy"):
+    for image in ("prequal-backend", "prequal-envoy", "prequal-mesh"):
         text = text.replace(f"image: {image}:{TAG}", f"image: {image_ref(image, tag)}")
     return text
 
 
-def reset_backends(image_tag):
-    """Bring up a fresh backend fleet (called per rep, so reps are independent).
-    Backend state survives a rep — timed-out requests keep computing, so queues drain
-    for minutes and overload leaves heaps near the memory limit — and a rolling image
-    swap can deadlock on the zero-headroom fleet (every pinned core occupied + hard
-    topology spread). Scaling to zero first clears both and avoids the deadlock; the
-    apply restores the manifest replica counts. Tolerant of a not-yet-created fleet."""
-    tiers = ("backend-fast", "backend-medium", "backend-slow")
-    sh("kubectl", "-n", NS, "scale", "deploy", *tiers, "--replicas=0", check=False)
+def render_mesh_envoy(out_dir, policy):
+    """Render the merged caller+responder config: one peers-<cap> STRICT_DNS cluster +
+    one x-proc-type route per capability, reusing run.py's policy/filter substitutions."""
+    route = """\
+                        - match:
+                            prefix: "/"
+                            headers:
+                              - name: x-proc-type
+                                string_match: {{ exact: "{cap}" }}
+                          route: {{ cluster: peers-{cap} }}
+"""
+    cluster = """\
+    - name: peers-{cap}
+      connect_timeout: 1s
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      circuit_breakers:
+        thresholds:
+          - max_connections: 16384
+            max_pending_requests: 16384
+            max_requests: 16384
+      load_balancing_policy:
+        policies:
+{policy_block}
+      load_assignment:
+        cluster_name: peers-{cap}
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: peers-{cap}.{ns}.svc.cluster.local
+                      port_value: 3000
+"""
+    routes = "".join(route.format(cap=c) for c in CAPS)
+    clusters = "".join(
+        cluster.format(cap=c, ns=NS, policy_block=POLICIES[policy].rstrip("\n"))
+        for c in CAPS
+    )
+    config = (
+        (BENCH / "mesh.tmpl.yaml")
+        .read_text()
+        .replace("###ROUTES###", routes.rstrip("\n"))
+        .replace("###CLUSTERS###", clusters.rstrip("\n"))
+        .replace("###HTTP_FILTER###", HTTP_FILTERS.get(policy, ""))
+    )
+    cfg = out_dir / "mesh.yaml"
+    cfg.write_text(config)
+    return cfg
+
+
+def reset_fleet(app, manifest, deps, image_tag):
+    """Bring up a fresh work fleet (called per rep, so reps are independent). Fleet state
+    survives a rep — timed-out requests keep computing, so queues drain for minutes and
+    overload leaves heaps near the memory limit — and a rolling image swap can deadlock on
+    the zero-headroom fleet (every pinned core occupied + hard topology spread). Scaling to
+    zero first clears both and avoids the deadlock; the apply restores the manifest replica
+    counts. Tolerant of a not-yet-created fleet. `app` is the pod label, `manifest` the
+    fleet file, `deps` the Deployments to scale/await (backend tiers or mesh tier x cap)."""
+    sh("kubectl", "-n", NS, "scale", "deploy", *deps, "--replicas=0", check=False)
     sh(
         "kubectl",
         "-n",
@@ -233,17 +305,27 @@ def reset_backends(image_tag):
         "--for=delete",
         "pod",
         "-l",
-        "app=prequal-backend",
+        f"app={app}",
         "--timeout=180s",
         check=False,
         timeout=240,
     )
-    kubectl("apply", "-f", "-", input=render_manifest("backend.yaml", image_tag))
-    for dep in tiers:
-        # 600s, not 300s: all 27 pods restart at once on ~98%-packed nodes, so under
-        # startup contention the slow tier can take >5 min to pass readiness; the old
-        # 300s intermittently dropped runs with a rollout-status timeout.
+    kubectl("apply", "-f", "-", input=render_manifest(manifest, image_tag))
+    for dep in deps:
+        # 600s, not 300s: all pods restart at once on ~98%-packed nodes, so under startup
+        # contention the slow tier can take >5 min to pass readiness; the old 300s
+        # intermittently dropped runs with a rollout-status timeout.
         kubectl("rollout", "status", f"deploy/{dep}", "--timeout=600s", timeout=660)
+
+
+def reset_backends(image_tag):
+    """Fresh reverse-proxy backend fleet (three work tiers)."""
+    reset_fleet(
+        "prequal-backend",
+        "backend.yaml",
+        ("backend-fast", "backend-medium", "backend-slow"),
+        image_tag,
+    )
 
 
 def drain_backends(timeout=180):
@@ -299,14 +381,19 @@ def wait_fleet(expected, timeout=240):
         time.sleep(2)
 
 
-def render_nighthawk(rps, duration):
-    """Nighthawk's --rps is per worker: the requested aggregate is split evenly."""
+def render_nighthawk(rps, duration, target="http://ingress:10000/work", header=None):
+    """Nighthawk's --rps is per worker: the requested aggregate is split evenly. `target`
+    and `header` select the topology: reverse-proxy hits the ingress with no header;
+    sidecar hits the mesh ClusterIP with a --request-header x-proc-type:<cap>."""
+    header_arg = f"--request-header {header} " if header else ""
     return (
         (DEPLOY / "nighthawk-job.tmpl.yaml")
         .read_text()
         .replace("###RPS###", str(rps // NIGHTHAWK_CONCURRENCY))
         .replace("###DURATION###", str(duration))
         .replace("###CONCURRENCY###", str(NIGHTHAWK_CONCURRENCY))
+        .replace("###HEADER###", header_arg)
+        .replace("###TARGET###", target)
     )
 
 
@@ -572,15 +659,107 @@ def run_dynamic(args):
     print(f"=> {replicas} backends, {reps} dynamic rep(s) in {out_dir}")
 
 
-def run(args, job):
+def drive_rep(dest, pool, duration, job):
+    """One Nighthawk run of `job` against an already-up fleet, with the admin :9901
+    already port-forwarded: reset counters, apply the load, accumulate `service`-container
+    CPU over the offered-load window (churn-safe per-pod increment sampling), then collect
+    + write summary/raw JSON to `dest`. Returns the backend_cpu pct_alloc (None if the
+    kubelet counter was unavailable)."""
+    dest.mkdir(parents=True, exist_ok=True)
+    try:  # admin calls are best-effort — the result comes from the
+        post("/reset_counters")  # Nighthawk logs, not the Envoy counters
+    except OSError:
+        pass
+    nighthawk_apply(job)  # blocks until the load pod is Running
+    cpu_prev, ant0, clock0 = (
+        backend_cpu_by_pod(),
+        antagonist_core_sec(),
+        time.monotonic(),
+    )
+    # CPU is accumulated as per-pod counter increments sampled every ~15s over the load
+    # window (not two endpoint snapshots): under pod churn a killed pod's counter vanishes
+    # and its replacement restarts at ~0, so endpoint deltas under-count; per-pod
+    # increments lose at most the victim's final <=15s. New pods count from ~0 (= their
+    # in-window use). Without churn this sums to exactly the old two-snapshot delta.
+    cpu_ok, cpu_acc = bool(cpu_prev), 0
+    t_end = clock0 + duration
+    while True:
+        remaining = t_end - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(15.0, remaining))
+        cur = backend_cpu_by_pod()
+        if not cur:
+            continue  # transient kubelet error; resync on next sample
+        if cpu_prev:
+            for pod_name, usec in cur.items():
+                prev_usec = cpu_prev.get(pod_name)
+                cpu_acc += (
+                    max(0, usec - prev_usec) if prev_usec is not None else usec
+                )
+        cpu_prev = cur
+    ant1, clock1 = antagonist_core_sec(), time.monotonic()
+    nighthawk = nighthawk_collect()  # drains the backlog; counters already taken
+    try:  # the rep's Envoy counters; reset above, snapshotted after
+        stats = get("/stats", timeout=10)
+    except OSError:
+        stats = ""
+    summary = summarize(nighthawk)
+    summary["duration_s"] = next(
+        (
+            float(str(r["execution_duration"]).rstrip("s"))
+            for r in nighthawk["results"]
+            if r.get("name") == "global" and "execution_duration" in r
+        ),
+        0.0,
+    )
+    if cpu_ok and pool > 0 and summary["duration_s"] > 0:
+        # Mean service-container CPU during the offered-load window, from the kubelet
+        # usageCoreNanoSeconds counter (what `kubectl top` reads), accumulated per pod
+        # (churn-safe, see the sampling loop). The window brackets exactly the load --
+        # NOT Job completion, which lags load end by ~3x while Nighthawk drains the
+        # backlog (that dilution once read a saturated fleet as ~38%). Each service is
+        # capped at one core, so pct_alloc <= 100%. The antagonist burns in the service
+        # cgroup, so it's counted here (real load) and reported separately.
+        window_s = clock1 - clock0
+        cores = cpu_acc / 1e6 / window_s
+        summary["backend_cpu"] = {
+            "cores": round(cores, 2),
+            "antagonist_cores": round((ant1 - ant0) / window_s, 2),
+            "pct_alloc": round(100 * cores / pool, 1),
+        }
+    if stats:
+        (dest / "envoy_stats.txt").write_text(stats)
+    (dest / "nighthawk.json").write_text(json.dumps(nighthawk, indent=2))
+    (dest / "summary.json").write_text(json.dumps(summary, indent=2))
+    return summary.get("backend_cpu", {}).get("pct_alloc")
+
+
+def run(args):
     policy, profile, reps = args.policy, args.profile, args.reps
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out_dir = RESULTS / f"{policy}-{profile}-{timestamp}"
+    out_dir = RESULTS / f"{policy}-{profile}-{topology_suffix(args)}{timestamp}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     sh("kubectl", "apply", "-f", str(DEPLOY / "namespace.yaml"))
-    apply_configmap("responder", "responder.yaml", ENVOY / "responder.yaml")
     apply_configmap("prequal", "prequal.json", ENVOY / "prequal.json")
+
+    if args.topology == "sidecar":
+        run_sidecar(args, out_dir)
+    else:
+        run_reverse_proxy(args, out_dir)
+
+
+def topology_suffix(args):
+    """`sidecar-` tags sidecar result dirs; reverse-proxy keeps the historical name so
+    compare.py and existing result sets are unaffected."""
+    return "sidecar-" if args.topology == "sidecar" else ""
+
+
+def run_reverse_proxy(args, out_dir):
+    """Standalone ingress Envoy reverse-proxying the backend fleet (default topology)."""
+    policy, reps = args.policy, args.reps
+    apply_configmap("responder", "responder.yaml", ENVOY / "responder.yaml")
     apply_configmap(
         "ingress-envoy", "envoy.yaml", render_ingress_envoy(out_dir, policy)
     )
@@ -589,6 +768,7 @@ def run(args, job):
     kubectl("rollout", "restart", "deploy/ingress")  # pick up the new policy ConfigMap
     kubectl("rollout", "status", "deploy/ingress", "--timeout=300s", timeout=360)
 
+    job = render_nighthawk(args.rps, args.duration)
     replicas = 0
     with port_forward("svc/ingress", "9901:9901"):
         # Deploy the backend fleet ONCE, not per rep: a full scale-to-0 + delete + rollout
@@ -608,82 +788,55 @@ def run(args, job):
                 antagonist(args.antagonist_seed, args.duration + 120, dest),
                 reaper(args.pod_chaos_seed, args.duration + 120, dest),
             ):
-                try:  # admin calls are best-effort — the result comes from the
-                    post("/reset_counters")  # Nighthawk logs, not the ingress counters
-                except OSError:
-                    pass
-                nighthawk_apply(job)  # blocks until the load pod is Running
-                cpu_prev, ant0, clock0 = (
-                    backend_cpu_by_pod(),
-                    antagonist_core_sec(),
-                    time.monotonic(),
-                )
-                # CPU is accumulated as per-pod counter increments sampled every ~15s
-                # over the load window (not two endpoint snapshots): under pod churn a
-                # killed pod's counter vanishes and its replacement restarts at ~0, so
-                # endpoint deltas under-count; per-pod increments lose at most the
-                # victim's final <=15s. New pods count from ~0 (= their in-window use).
-                # Without churn this sums to exactly the old two-snapshot delta.
-                cpu_ok, cpu_acc = bool(cpu_prev), 0
-                t_end = clock0 + args.duration
-                while True:
-                    remaining = t_end - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    time.sleep(min(15.0, remaining))
-                    cur = backend_cpu_by_pod()
-                    if not cur:
-                        continue  # transient kubelet error; resync on next sample
-                    if cpu_prev:
-                        for pod_name, usec in cur.items():
-                            prev_usec = cpu_prev.get(pod_name)
-                            cpu_acc += (
-                                max(0, usec - prev_usec)
-                                if prev_usec is not None
-                                else usec
-                            )
-                    cpu_prev = cur
-                ant1, clock1 = antagonist_core_sec(), time.monotonic()
-                nighthawk = (
-                    nighthawk_collect()
-                )  # drains the backlog; counters already taken
-                try:  # the rep's ingress counters; reset above, snapshotted after
-                    stats = get("/stats", timeout=10)
-                except OSError:
-                    stats = ""
-                summary = summarize(nighthawk)
-                summary["duration_s"] = next(
-                    (
-                        float(str(r["execution_duration"]).rstrip("s"))
-                        for r in nighthawk["results"]
-                        if r.get("name") == "global" and "execution_duration" in r
-                    ),
-                    0.0,
-                )
-                if cpu_ok and pool > 0 and summary["duration_s"] > 0:
-                    # Mean service-container CPU during the offered-load window, from the
-                    # kubelet usageCoreNanoSeconds counter (what `kubectl top` reads),
-                    # accumulated per pod (churn-safe, see the sampling loop). The window
-                    # brackets exactly the load -- NOT Job completion, which lags load end
-                    # by ~3x while Nighthawk drains the backlog (that dilution once read a
-                    # saturated fleet as ~38%). Each service is capped at one core, so
-                    # pct_alloc <= 100%. The antagonist burns in the service cgroup, so
-                    # it's counted here (real load) and reported separately.
-                    window_s = clock1 - clock0
-                    cores = cpu_acc / 1e6 / window_s
-                    summary["backend_cpu"] = {
-                        "cores": round(cores, 2),
-                        "antagonist_cores": round((ant1 - ant0) / window_s, 2),
-                        "pct_alloc": round(100 * cores / pool, 1),
-                    }
-                if stats:
-                    (dest / "envoy_stats.txt").write_text(stats)
-                (dest / "nighthawk.json").write_text(json.dumps(nighthawk, indent=2))
-                (dest / "summary.json").write_text(json.dumps(summary, indent=2))
-                cpu = summary.get("backend_cpu", {}).get("pct_alloc")
-                warn = "  WARN <70%" if cpu is not None and cpu < 70 else ""
-                print(f"rep {i + 1}/{reps}: {dest}  backend_cpu={cpu}% of alloc{warn}")
+                cpu = drive_rep(dest, pool, args.duration, job)
+            warn = "  WARN <70%" if cpu is not None and cpu < 70 else ""
+            print(f"rep {i + 1}/{reps}: {dest}  backend_cpu={cpu}% of alloc{warn}")
     print(f"=> {replicas} backends, {reps} rep(s) in {out_dir}")
+
+
+def run_sidecar(args, out_dir):
+    """Collapsed mesh tier: no standalone ingress and no `backend` cluster — every pod
+    runs the merged caller+responder Envoy. Same per-rep methodology as reverse-proxy
+    (fresh fleet + seeded antagonist), but one Nighthawk Job is driven per capability
+    (static x-proc-type header) against the dumb `mesh` ClusterIP, which kube-proxy
+    L4-round-robins across the mesh pods' :10000."""
+    policy, reps = args.policy, args.reps
+    deps = [f"mesh-{tier}-{cap}" for tier in ("fast", "medium", "slow") for cap in CAPS]
+    apply_configmap("mesh-envoy", "mesh.yaml", render_mesh_envoy(out_dir, policy))
+
+    pool = 0
+    for i in range(reps):
+        rep_dir = out_dir / f"rep{i:02d}" if reps > 1 else out_dir
+        rep_dir.mkdir(parents=True, exist_ok=True)
+        # Fresh mesh fleet PER REP (see run_reverse_proxy); reset before the antagonist
+        # so its pod capture never sees a rollout.
+        reset_fleet("prequal-mesh", "mesh.yaml", deps, args.image_tag)
+        pool = backend_pool_cores("prequal-mesh")
+        # The rep runs len(CAPS) Nighthawk Jobs back to back, so the antagonist must span
+        # them all (each window is ~duration + Job startup/drain).
+        span = args.duration * len(CAPS) + 120
+        with antagonist(args.antagonist_seed, span, rep_dir):
+            # Each pod's merged Envoy serves both roles on one :9901; port-forward one pod
+            # (re-resolved per rep — the fleet is fresh) for best-effort stats. The result
+            # itself comes from the Nighthawk logs, so a single pod's admin is enough.
+            mesh_pod = kubectl(
+                "get", "pods", "-l", "app=prequal-mesh",
+                "-o", "jsonpath={.items[0].metadata.name}", capture_output=True,
+            ).stdout.strip()
+            with port_forward(f"pod/{mesh_pod}", "9901:9901"):
+                for cap in CAPS:
+                    dest = rep_dir / f"cap-{cap}"
+                    job = render_nighthawk(
+                        args.rps, args.duration,
+                        target="http://mesh:10000/work", header=f"x-proc-type:{cap}",
+                    )
+                    cpu = drive_rep(dest, pool, args.duration, job)
+                    warn = "  WARN <70%" if cpu is not None and cpu < 70 else ""
+                    print(
+                        f"rep {i + 1}/{reps} cap={cap}: {dest}  "
+                        f"backend_cpu={cpu}% of alloc{warn}"
+                    )
+    print(f"=> {int(pool)} mesh pods, {reps} rep(s) x {len(CAPS)} cap(s) in {out_dir}")
 
 
 def main():
@@ -749,6 +902,13 @@ def main():
         default=0,
         help="dynamic load: seed for the jitter RNG",
     )
+    runner.add_argument(
+        "--topology",
+        choices=("reverse-proxy", "sidecar"),
+        default="reverse-proxy",
+        help="reverse-proxy: standalone ingress + backend fleet; "
+        "sidecar: collapsed mesh tier (LB on every pod)",
+    )
     sub.add_parser("down", help="delete the namespace")
     args = ap.parse_args()
 
@@ -758,7 +918,7 @@ def main():
         if args.load_profile is not None or args.base_rps is not None:
             run_dynamic(args)
         else:
-            run(args, render_nighthawk(args.rps, args.duration))
+            run(args)
     else:
         sh("kubectl", "delete", "namespace", NS, "--ignore-not-found")
 
