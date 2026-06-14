@@ -510,30 +510,33 @@ def run_dynamic(args):
     )
 
     replicas = 0
-    for i in range(reps):
-        dest = out_dir / f"rep{i:02d}" if reps > 1 else out_dir
-        dest.mkdir(parents=True, exist_ok=True)
-        reset_backends(args.image_tag)
-        replicas = wait_fleet(int(backend_pool_cores()))
-        with (
-            antagonist(args.antagonist_seed, args.duration + 120, dest),
-            reaper(args.pod_chaos_seed, args.duration + 120, dest),
-            loadgen(args, args.duration, dest),
-        ):
-            start = time.monotonic()
-            with (dest / "time_series.csv").open("w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=TIMESERIES_COLS)
-                writer.writeheader()
-                while True:
-                    t = time.monotonic() - start
-                    if t >= args.duration:
-                        break
-                    writer.writerow(timeseries_sample(t))
-                    f.flush()
-                    time.sleep(min(5.0, args.duration - (time.monotonic() - start)))
-        print(
-            f"rep {i + 1}/{reps}: {dest}  time_series.csv ({sum(1 for _ in (dest / 'time_series.csv').open()) - 1} samples)"
-        )
+    # wait_healthy() (inside wait_fleet) reads the ingress admin via this forward, and
+    # the Prometheus offered/error rates are LB-side, so the forward spans the reps.
+    with port_forward("svc/ingress", "9901:9901"):
+        for i in range(reps):
+            dest = out_dir / f"rep{i:02d}" if reps > 1 else out_dir
+            dest.mkdir(parents=True, exist_ok=True)
+            reset_backends(args.image_tag)
+            replicas = wait_fleet(int(backend_pool_cores()))
+            with (
+                antagonist(args.antagonist_seed, args.duration + 120, dest),
+                reaper(args.pod_chaos_seed, args.duration + 120, dest),
+                loadgen(args, args.duration, dest),
+            ):
+                start = time.monotonic()
+                with (dest / "time_series.csv").open("w", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=TIMESERIES_COLS)
+                    writer.writeheader()
+                    while True:
+                        t = time.monotonic() - start
+                        if t >= args.duration:
+                            break
+                        writer.writerow(timeseries_sample(t))
+                        f.flush()
+                        time.sleep(min(5.0, args.duration - (time.monotonic() - start)))
+            print(
+                f"rep {i + 1}/{reps}: {dest}  time_series.csv ({sum(1 for _ in (dest / 'time_series.csv').open()) - 1} samples)"
+            )
 
     kubectl("delete", "deploy", "nighthawk-gen", "--ignore-not-found", check=False)
     print(f"=> {replicas} backends, {reps} dynamic rep(s) in {out_dir}")
