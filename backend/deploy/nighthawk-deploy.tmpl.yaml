@@ -1,0 +1,28 @@
+# Horizontally-scalable load generator: a Deployment of independent open-loop
+# Nighthawk clients, each offering a fixed ###PERPOD_RPS### against the ingress.
+# loadgen.py varies the AGGREGATE offered rate by scaling this Deployment — killing a
+# replica drops the offered load by one quantum, resurrecting one adds it back — which
+# is how a dynamic run ramps past the tip and back down. replicas starts at 0; the
+# controller owns the count. Each pod runs for the whole window (###DURATION###) so a
+# resurrected pod keeps generating until the run ends; run_k8s deletes the Deployment
+# at teardown. One worker (concurrency 1) ~= one core ~= the per-pod quantum in rps.
+# Same open-loop flags / failure-predicate thresholds as the single-shot Job.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: nighthawk-gen, namespace: prequal, labels: { loadgen: "1" } }
+spec:
+  replicas: 0
+  selector: { matchLabels: { app: nighthawk-gen } }
+  template:
+    metadata: { labels: { app: nighthawk-gen, loadgen: "1" } }
+    spec:
+      nodeSelector: { prequal/role: client }  # off the backend nodes; split to a dedicated loadgen role at scale
+      containers:
+        - name: nighthawk
+          image: envoyproxy/nighthawk-dev:latest
+          imagePullPolicy: IfNotPresent  # :latest would re-pull on every pod start and hit registry rate limits
+          command: ["sh", "-c"]
+          args: ["exec nighthawk_client --open-loop --protocol http2 --max-active-requests 8192 --max-pending-requests 1000 --failure-predicate benchmark.http_4xx:1000000 --failure-predicate benchmark.http_5xx:1000000 --failure-predicate benchmark.pool_connection_failure:1000000 --failure-predicate requestsource.upstream_rq_5xx:1000000 --rps ###PERPOD_RPS### --duration ###DURATION### --concurrency 1 --output-format json http://ingress:10000/work 2>/dev/null"]
+          resources:
+            requests: { cpu: "1", memory: 2Gi }
+            limits: { cpu: "1", memory: 2Gi }
