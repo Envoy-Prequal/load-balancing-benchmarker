@@ -567,6 +567,49 @@ function aggregateRun(dir) {
   };
 }
 
+// Aggregate a dynamic (variable-rps) run from its per-rep time_series.csv (there is
+// no summary.json). Those hold per-5s LB-side samples; report central-tendency latency
+// (median over active-load samples), the integrated error rate, the offered-rps range,
+// and peak fleet RIF — so the run shows in the table like a fixed-rps run.
+function aggregateDynamicRun(dir) {
+  const files = collectRunFiles(dir, "time_series.csv");
+  if (!files.length) return null;
+  const off = [], p50 = [], p99 = [], p999 = [], rif = [];
+  let treq = 0, terr = 0;
+  const dt = 5;
+  for (const f of files) {
+    let text;
+    try { text = fs.readFileSync(f, "utf-8"); } catch { continue; }
+    const lines = text.trim().split(/\r?\n/);
+    const hdr = (lines.shift() || "").split(",");
+    const ix = (k) => hdr.indexOf(k);
+    for (const line of lines) {
+      const c = line.split(",");
+      const o = parseFloat(c[ix("offered_rps")]);
+      if (!(o > 0)) continue; // skip inter-rep gaps (no load -> stale/NaN latency)
+      off.push(o);
+      const push = (arr, k) => { const v = parseFloat(c[ix(k)]); if (v === v) arr.push(v); };
+      push(p50, "p50"); push(p99, "p99"); push(p999, "p999"); push(rif, "sum_rif");
+      const e = parseFloat(c[ix("err_rps")]);
+      treq += o * dt; terr += (e === e ? e : 0) * dt;
+    }
+  }
+  if (!off.length) return null;
+  // Mean over active-load samples (not median): the regression in a variable-rps run
+  // shows up at the load peaks, which a median would wash out; the mean keeps them
+  // visible, and a sustained tip drags it up correctly. Detail lives in the graphs.
+  const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  return {
+    reps: files.length, dynamic: true,
+    p50: mean(p50), p95: null, p99: mean(p99), p999: mean(p999),
+    errPct: treq ? (100 * terr) / treq : null,
+    incompletePct: null, totalReq: Math.round(treq), cpu: null,
+    rpsMin: Math.round(Math.min(...off)), rpsMax: Math.round(Math.max(...off)),
+    rpsMean: Math.round(off.reduce((a, b) => a + b, 0) / off.length),
+    sumRifMax: rif.length ? Math.round(Math.max(...rif)) : null,
+  };
+}
+
 // Aggregate RPS for a run: prefer the recorded meta value, else derive it from a
 // nighthawk.json (requests_per_second x concurrency) so older runs still show it.
 function runRps(dir, metaRps) {
@@ -599,6 +642,64 @@ function deriveLbConfig(branch) {
   return { ...LB_DEFAULTS, ...(LB_BY_BRANCH[branch] || {}), inferred: true };
 }
 
+// Minimal dependency-free SVG line chart (server-rendered) for the time-series view.
+function svgLineChart(title, series) {
+  const W = 880, H = 220, pl = 56, pr = 14, pt = 28, pb = 22;
+  const all = series.flatMap((s) => s.data).filter((v) => v === v);
+  let ymax = all.length ? Math.max(...all) : 1;
+  ymax = ymax > 0 ? ymax * 1.1 : 1;
+  const n = Math.max(...series.map((s) => s.data.length), 1);
+  const x = (i) => pl + (W - pl - pr) * (n > 1 ? i / (n - 1) : 0);
+  const y = (v) => pt + (H - pt - pb) * (1 - v / ymax);
+  const poly = (s) => {
+    const pts = s.data.map((v, i) => (v === v ? `${x(i).toFixed(1)},${y(v).toFixed(1)}` : null)).filter(Boolean).join(" ");
+    return `<polyline fill="none" stroke="${s.color}" stroke-width="1.5" points="${pts}"/>`;
+  };
+  const legend = series.map((s, i) => `<text x="${W - pr - (series.length - i) * 78}" y="18" fill="${s.color}" font-size="11">${s.name}</text>`).join("");
+  return `<div class="c"><svg viewBox="0 0 ${W} ${H}" width="100%" preserveAspectRatio="xMidYMid meet">
+    <text x="${pl}" y="18" fill="#9aa4b2" font-size="12">${title}</text>${legend}
+    <line x1="${pl}" y1="${pt}" x2="${pl}" y2="${H - pb}" stroke="#2a3140"/>
+    <line x1="${pl}" y1="${H - pb}" x2="${W - pr}" y2="${H - pb}" stroke="#2a3140"/>
+    <text x="6" y="${pt + 4}" fill="#6b7280" font-size="10">${ymax.toFixed(0)}</text>
+    <text x="6" y="${H - pb}" fill="#6b7280" font-size="10">0</text>
+    ${series.map(poly).join("")}
+  </svg></div>`;
+}
+
+// Time-series graphs for a dynamic (variable-rps) run, rendered from time_series.csv.
+app.get("/graphs", (req, res) => {
+  const name = String(req.query.run || "").replace(/[^a-zA-Z0-9._-]/g, "");
+  const files = name ? collectRunFiles(path.join(RESULTS_DIR, name), "time_series.csv") : [];
+  if (!files.length) return res.status(404).send("No time-series data for this run.");
+  const cols = ["offered_rps", "p50", "p99", "p999", "sum_rif", "err_rps"];
+  const data = Object.fromEntries(cols.map((c) => [c, []]));
+  for (const f of files) {
+    const lines = fs.readFileSync(f, "utf-8").trim().split(/\r?\n/);
+    const hdr = (lines.shift() || "").split(",");
+    for (const line of lines) {
+      const c = line.split(",");
+      for (const col of cols) { const i = hdr.indexOf(col); data[col].push(i >= 0 ? parseFloat(c[i]) : NaN); }
+    }
+  }
+  const charts = [
+    svgLineChart("Offered RPS", [{ name: "offered", color: "#3b82f6", data: data.offered_rps }]),
+    svgLineChart("Latency (ms)", [
+      { name: "p50", color: "#22c55e", data: data.p50 },
+      { name: "p99", color: "#f59e0b", data: data.p99 },
+      { name: "p99.9", color: "#ef4444", data: data.p999 },
+    ]),
+    svgLineChart("Sum RIF (backend in-flight)", [{ name: "sum_rif", color: "#a855f7", data: data.sum_rif }]),
+    svgLineChart("Errors (5xx / s)", [{ name: "err_rps", color: "#ef4444", data: data.err_rps }]),
+  ].join("");
+  res.send(`<!doctype html><html><head><meta charset="utf-8"><title>${name} — graphs</title>
+<style>body{font-family:system-ui,sans-serif;background:#0b0e14;color:#e6e6e6;margin:0;padding:20px}
+h1{font-size:15px;font-weight:600;word-break:break-all}.c{background:#11151f;border:1px solid #1e2430;border-radius:8px;margin:12px 0;padding:8px 4px}
+a{color:#6ab3ff}</style></head><body>
+<p><a href="/">← back to results</a></p><h1>${name}</h1>
+<p style="color:#7a8290;font-size:12px">${files.length} rep(s), reps concatenated; x = 5s samples over the run.</p>
+${charts}</body></html>`);
+});
+
 app.get("/results.json", (req, res) => {
   try {
     if (!fs.existsSync(RESULTS_DIR)) return res.json({ total: 0, offset: 0, limit: 0, runs: [] });
@@ -619,7 +720,7 @@ app.get("/results.json", (req, res) => {
       const parsed = parseRunDir(name);
       const policy = (meta && meta.policy) || parsed.policy;
       return {
-        name, ...parsed, ...(aggregateRun(dir) || { reps: 0 }),
+        name, ...parsed, ...(aggregateRun(dir) || aggregateDynamicRun(dir) || { reps: 0 }),
         branch: (meta && meta.branch) || null,
         topology: (meta && meta.topology) || null,
         submittedBy: (meta && meta.submittedBy) || null,
@@ -1157,6 +1258,7 @@ app.get("/", (req, res) => {
           var head=document.createElement("div"); head.className="run-head";
           var b=document.createElement("span"); b.className="badge"+(latest?" latest-b":""); b.textContent=r.policy||"run"; head.appendChild(b);
           if(r.topology==="sidecar"){ var tb=document.createElement("span"); tb.className="badge branch-b"; tb.textContent="sidecar"; head.appendChild(tb); }
+          if(r.dynamic){ var db=document.createElement("span"); db.className="badge branch-b"; db.textContent="variable rps"; head.appendChild(db); }
           if(r.branch){ var bb=document.createElement("span"); bb.className="badge branch-b"; bb.textContent=r.branch; head.appendChild(bb); }
           if(r.submittedBy){ var sb=document.createElement("span"); sb.className="badge by-b"; sb.textContent=r.submittedBy; head.appendChild(sb); }
           if(r.antagonist){
@@ -1169,19 +1271,26 @@ app.get("/", (req, res) => {
           card.appendChild(head);
           var mw=document.createElement("div"); mw.className="run-metrics";
           if(r.reps){
-            if(r.rps!=null) mw.appendChild(metric("rps",String(r.rps)));
+            if(r.dynamic && r.rpsMin!=null) mw.appendChild(metric("rps",r.rpsMin+"–"+r.rpsMax,"var"));
+            else if(r.rps!=null) mw.appendChild(metric("rps",String(r.rps)));
             if(r.cpu!=null) mw.appendChild(metric("cpu",Math.round(r.cpu)+"%"));
             mw.appendChild(metric("p50",ms(r.p50)));
-            mw.appendChild(metric("p95",ms(r.p95)));
+            if(!r.dynamic) mw.appendChild(metric("p95",ms(r.p95)));
             mw.appendChild(metric("p99",ms(r.p99)));
             mw.appendChild(metric("p99.9",ms(r.p999)));
             mw.appendChild(metric("err",r.errPct==null?"–":r.errPct.toFixed(2)+"%","err"+(r.errPct>1?" bad":"")));
+            if(r.dynamic && r.sumRifMax!=null) mw.appendChild(metric("max RIF",String(r.sumRifMax)));
             if(r.incompletePct!=null && r.incompletePct>=0.1) mw.appendChild(metric("unfin",r.incompletePct.toFixed(1)+"%"));
             mw.appendChild(metric("reps",String(r.reps)));
           } else {
             var none=document.createElement("div"); none.className="ml"; none.textContent="no summary found"; mw.appendChild(none);
           }
           card.appendChild(mw);
+          if(r.dynamic){
+            var ga=document.createElement("a"); ga.href="/graphs?run="+encodeURIComponent(r.name); ga.target="_blank";
+            ga.textContent="📈 View graphs"; ga.style.cssText="display:inline-block;margin:2px 0 4px;font-size:12px;color:#6ab3ff;text-decoration:none";
+            card.appendChild(ga);
+          }
           if(r.params){
             var det=document.createElement("details"); det.className="run-params";
             var sum=document.createElement("summary"); sum.textContent="params"; det.appendChild(sum);
