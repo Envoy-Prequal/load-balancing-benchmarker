@@ -1,4 +1,4 @@
-# Backend fleet: three work tiers (14 fast / 8 medium / 5 slow) spread evenly across
+# Backend fleet: three work tiers (3 fast / 8 medium / 10 slow) spread evenly across
 # the nodes labeled prequal/role=backend. Pods are Guaranteed QoS with the `service`
 # container at exactly 1 integer CPU, so the kubelet's static CPU manager pins each
 # replica to its own exclusive core; per-replica CPU contention can then be injected
@@ -16,7 +16,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: backend-fast, namespace: prequal }
 spec:
-  replicas: 11
+  replicas: 3
   selector: { matchLabels: { app: prequal-backend, tier: fast } }
   template:
     metadata: { labels: { app: prequal-backend, tier: fast } }
@@ -59,7 +59,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: backend-medium, namespace: prequal }
 spec:
-  replicas: 6
+  replicas: 8
   selector: { matchLabels: { app: prequal-backend, tier: medium } }
   template:
     metadata: { labels: { app: prequal-backend, tier: medium } }
@@ -81,12 +81,12 @@ spec:
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "150000" }
-            - { name: HASH_CALCULATIONS_SD, value: "30000" }
-            - { name: RANDOM_ARRAY_ACCESSES, value: "150" }
-            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "30" }
-            - { name: IO_OPERATIONS, value: "3" }
-            - { name: IO_OPERATIONS_SD, value: "1" }
+            - { name: HASH_CALCULATIONS, value: "200000" }
+            - { name: HASH_CALCULATIONS_SD, value: "40000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "200" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
+            - { name: IO_OPERATIONS, value: "4" }
+            - { name: IO_OPERATIONS_SD, value: "2" }
         - name: responder
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
@@ -102,7 +102,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: backend-slow, namespace: prequal }
 spec:
-  replicas: 4
+  replicas: 10
   selector: { matchLabels: { app: prequal-backend, tier: slow } }
   template:
     metadata: { labels: { app: prequal-backend, tier: slow } }
@@ -124,12 +124,12 @@ spec:
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "200000" }
-            - { name: HASH_CALCULATIONS_SD, value: "40000" }
-            - { name: RANDOM_ARRAY_ACCESSES, value: "200" }
-            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
-            - { name: IO_OPERATIONS, value: "4" }
-            - { name: IO_OPERATIONS_SD, value: "1" }
+            - { name: HASH_CALCULATIONS, value: "400000" }
+            - { name: HASH_CALCULATIONS_SD, value: "80000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "400" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "80" }
+            - { name: IO_OPERATIONS, value: "8" }
+            - { name: IO_OPERATIONS_SD, value: "4" }
         - name: responder
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
