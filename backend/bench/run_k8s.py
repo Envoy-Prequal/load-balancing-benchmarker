@@ -7,10 +7,12 @@ summarising are reused from run.py so the Docker and k3s paths can't drift and
 """
 
 import argparse
+import csv
 import datetime as dt
 import json
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
@@ -24,6 +26,7 @@ ENVOY = ROOT / "envoy"
 TAG = "dev"
 REGISTRY = "10.10.2.5:30500"  # testbed registry (deploy/registry.yaml)
 NIGHTHAWK_CONCURRENCY = 4  # workers; sized to the Job's pinned cores
+PROM_URL = "http://localhost:30090"  # Prometheus NodePort (deploy/monitoring.yaml), reachable on any node
 # Backend CPU is read from the kubelet Summary API of each backend node: cumulative
 # per-container counters that stay accurate under load (metrics-server does not) and
 # work across nodes. Every backend `service` container is pinned to one exclusive
@@ -41,9 +44,51 @@ def kubectl(*args, **kwargs):
     return sh("kubectl", "-n", NS, *args, **kwargs)
 
 
-def backend_cpu_usec():
-    """Cumulative CPU-microseconds of every backend `service` container, summed via
-    the kubelet Summary API of each backend node; None if unavailable."""
+def prom_query(query):
+    """Instant Prometheus query -> float, or None on miss/error. Best-effort: a
+    time-series sample must never fail the run, so any error is swallowed to None."""
+    try:
+        url = PROM_URL + "/api/v1/query?" + urllib.parse.urlencode({"query": query})
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            result = json.load(resp)["data"]["result"]
+        return float(result[0]["value"][1]) if result else None
+    except Exception:
+        return None
+
+
+# LB-side time-series signals, queried from the ingress Envoy (where all generators'
+# traffic converges, so latency/throughput are already aggregated regardless of how
+# many Nighthawk replicas are alive) plus the responder RIF. histogram_quantile is
+# bucket-quantized, which is fine for tip onset/recovery (orders-of-magnitude jumps);
+# sum_rif is the precise collapse indicator.
+_ING = 'envoy_http_conn_manager_prefix="ingress_http"'
+_LAT = f"rate(envoy_http_downstream_rq_time_bucket{{{_ING}}}[30s])"
+TIMESERIES_COLS = ["t", "offered_rps", "p50", "p99", "p999", "sum_rif", "err_rps"]
+
+
+def timeseries_sample(t):
+    return {
+        "t": round(t, 1),
+        "offered_rps": prom_query(
+            f"sum(rate(envoy_http_downstream_rq_total{{{_ING}}}[30s]))"
+        ),
+        "p50": prom_query(f"histogram_quantile(0.5, sum({_LAT}) by (le))"),
+        "p99": prom_query(f"histogram_quantile(0.99, sum({_LAT}) by (le))"),
+        "p999": prom_query(f"histogram_quantile(0.999, sum({_LAT}) by (le))"),
+        "sum_rif": prom_query("sum(envoy_dynamicmodulescustom_prequal_responder_rif)"),
+        "err_rps": prom_query(
+            f'sum(rate(envoy_http_downstream_rq_xx{{{_ING},envoy_response_code_class="5"}}[30s]))'
+        ),
+    }
+
+
+def backend_cpu_by_pod():
+    """Cumulative CPU-microseconds of every backend `service` container, keyed by
+    pod name, via the kubelet Summary API of each backend node; {} if unavailable.
+    Per-pod keying makes the measurement churn-safe: a summed counter silently
+    loses a killed pod's whole accumulation (its replacement restarts at ~0),
+    which under-counted chaos runs by ~25%."""
+    out = {}
     try:
         nodes = kubectl(
             "get",
@@ -54,7 +99,6 @@ def backend_cpu_usec():
             "jsonpath={.items[*].metadata.name}",
             capture_output=True,
         ).stdout.split()
-        total = 0
         for node in nodes:
             summary = json.loads(
                 kubectl(
@@ -69,18 +113,18 @@ def backend_cpu_usec():
                     continue
                 for container in pod.get("containers", []):
                     if container["name"] == "service":
-                        total += (
+                        out[pod["podRef"]["name"]] = (
                             container.get("cpu", {}).get("usageCoreNanoSeconds", 0)
                             // 1000
                         )
-        return total or None
+        return out
     except (
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,
         ValueError,
         KeyError,
     ):
-        return None
+        return {}
 
 
 def antagonist_core_sec():
@@ -239,6 +283,19 @@ def render_nighthawk(rps, duration):
     )
 
 
+def render_loadgen_deploy(per_pod_rps, duration):
+    """Nighthawk generator Deployment: one open-loop worker per replica at the per-pod
+    quantum. loadgen.py varies the aggregate offered rps by scaling the replica count.
+    Pods run the full window (+buffer) so a resurrected replica generates until run end.
+    """
+    return (
+        (DEPLOY / "nighthawk-deploy.tmpl.yaml")
+        .read_text()
+        .replace("###PERPOD_RPS###", str(int(per_pod_rps)))
+        .replace("###DURATION###", str(int(duration)))
+    )
+
+
 def nighthawk_apply(job):
     """Apply the Nighthawk Job and block until its pod is Running, i.e. the load is
     about to start. Opening the backend-CPU window here (rather than before apply)
@@ -340,6 +397,151 @@ def antagonist(seed, duration, out_dir):
         )
 
 
+@contextmanager
+def reaper(seed, duration, out_dir):
+    """Drive seeded pod-churn (random backend pod-kills via Chaos Mesh PodChaos)
+    for the span of a rep; no-op without a seed. Same lifecycle contract as
+    antagonist(): started after the fleet is up, SIGTERM runs its own cleanup,
+    and the label delete here is a non-blocking backstop."""
+    if seed is None:
+        yield
+        return
+    with (out_dir / "reaper.log").open("w") as log:
+        proc = subprocess.Popen(
+            [
+                "python3",
+                str(DEPLOY / "chaos" / "reaper.py"),
+                "--seed",
+                str(seed),
+                "--duration",
+                str(duration),
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    try:
+        yield
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        kubectl(
+            "delete",
+            "podchaos",
+            "-l",
+            "reaper=1",
+            "--ignore-not-found",
+            "--wait=false",
+            check=False,
+        )
+
+
+@contextmanager
+def loadgen(args, duration, out_dir):
+    """Drive the seeded dynamic-load controller for the span of a rep: it scales the
+    nighthawk-gen Deployment to follow the profile (+ optional jitter), so offered rps
+    varies over the window. Same lifecycle contract as antagonist()/reaper(): started
+    after the fleet is up, SIGTERM scales the generator fleet to 0, and the scale-to-0
+    here is a backstop so no generator bleeds load into the next rep."""
+    cmd = [
+        "python3",
+        str(DEPLOY / "chaos" / "loadgen.py"),
+        "--duration",
+        str(duration),
+        "--per-pod-rps",
+        str(args.per_pod_rps),
+        "--seed",
+        str(args.loadgen_seed),
+        "--jitter-rps",
+        str(args.jitter_rps),
+        "--jitter-interval",
+        str(args.jitter_interval),
+    ]
+    cmd += (
+        ["--profile", args.load_profile]
+        if args.load_profile
+        else ["--base-rps", str(args.base_rps)]
+    )
+    with (out_dir / "loadgen.log").open("w") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        yield
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        kubectl("scale", "deploy/nighthawk-gen", "--replicas=0", check=False)
+
+
+def run_dynamic(args):
+    """Dynamic-load run: instead of one fixed-rps Nighthawk Job, a scalable Nighthawk
+    Deployment whose replica count loadgen.py varies over time, so the offered rps
+    ramps over the window (e.g. past the tip and back, to probe onset vs recovery).
+    Since the load is non-stationary a single end-of-run percentile is meaningless, so
+    the measurement is a Prometheus time-series (LB-side latency + responder RIF +
+    offered/error rates) sampled every 5s into time_series.csv. Mirrors run()'s fleet
+    setup; the existing single-Job path is left untouched for comparable fixed-rps runs.
+    """
+    policy, profile, reps = args.policy, args.profile, args.reps
+    timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = RESULTS / f"{policy}-{profile}-dyn-{timestamp}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    sh("kubectl", "apply", "-f", str(DEPLOY / "namespace.yaml"))
+    apply_configmap("responder", "responder.yaml", ENVOY / "responder.yaml")
+    apply_configmap("prequal", "prequal.json", ENVOY / "prequal.json")
+    apply_configmap(
+        "ingress-envoy", "envoy.yaml", render_ingress_envoy(out_dir, policy)
+    )
+    kubectl("apply", "-f", "-", input=render_manifest("ingress.yaml", args.image_tag))
+    kubectl("rollout", "restart", "deploy/ingress")
+    kubectl("rollout", "status", "deploy/ingress", "--timeout=300s", timeout=360)
+    # The generator fleet (replicas 0); loadgen.py owns the count. Pods run duration+120
+    # so a late-resurrected replica keeps generating until the window closes.
+    kubectl(
+        "apply",
+        "-f",
+        "-",
+        input=render_loadgen_deploy(args.per_pod_rps, args.duration + 120),
+    )
+
+    replicas = 0
+    # wait_healthy() (inside wait_fleet) reads the ingress admin via this forward, and
+    # the Prometheus offered/error rates are LB-side, so the forward spans the reps.
+    with port_forward("svc/ingress", "9901:9901"):
+        for i in range(reps):
+            dest = out_dir / f"rep{i:02d}" if reps > 1 else out_dir
+            dest.mkdir(parents=True, exist_ok=True)
+            reset_backends(args.image_tag)
+            replicas = wait_fleet(int(backend_pool_cores()))
+            with (
+                antagonist(args.antagonist_seed, args.duration + 120, dest),
+                reaper(args.pod_chaos_seed, args.duration + 120, dest),
+                loadgen(args, args.duration, dest),
+            ):
+                start = time.monotonic()
+                with (dest / "time_series.csv").open("w", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=TIMESERIES_COLS)
+                    writer.writeheader()
+                    while True:
+                        t = time.monotonic() - start
+                        if t >= args.duration:
+                            break
+                        writer.writerow(timeseries_sample(t))
+                        f.flush()
+                        time.sleep(min(5.0, args.duration - (time.monotonic() - start)))
+            print(
+                f"rep {i + 1}/{reps}: {dest}  time_series.csv ({sum(1 for _ in (dest / 'time_series.csv').open()) - 1} samples)"
+            )
+
+    kubectl("delete", "deploy", "nighthawk-gen", "--ignore-not-found", check=False)
+    print(f"=> {replicas} backends, {reps} dynamic rep(s) in {out_dir}")
+
+
 def run(args, job):
     policy, profile, reps = args.policy, args.profile, args.reps
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -368,24 +570,49 @@ def run(args, job):
             reset_backends(args.image_tag)
             pool = backend_pool_cores()
             replicas = wait_fleet(int(pool))
-            with antagonist(args.antagonist_seed, args.duration + 120, dest):
+            with (
+                antagonist(args.antagonist_seed, args.duration + 120, dest),
+                reaper(args.pod_chaos_seed, args.duration + 120, dest),
+            ):
                 try:  # admin calls are best-effort — the result comes from the
                     post("/reset_counters")  # Nighthawk logs, not the ingress counters
                 except OSError:
                     pass
                 nighthawk_apply(job)  # blocks until the load pod is Running
-                cpu0, ant0, clock0 = (
-                    backend_cpu_usec(),
+                cpu_prev, ant0, clock0 = (
+                    backend_cpu_by_pod(),
                     antagonist_core_sec(),
                     time.monotonic(),
                 )
-                time.sleep(args.duration)  # close the window at load end, not Job end
-                cpu1, ant1, clock1 = (
-                    backend_cpu_usec(),
-                    antagonist_core_sec(),
-                    time.monotonic(),
-                )
-                nighthawk = nighthawk_collect()  # drains the backlog; counters already taken
+                # CPU is accumulated as per-pod counter increments sampled every ~15s
+                # over the load window (not two endpoint snapshots): under pod churn a
+                # killed pod's counter vanishes and its replacement restarts at ~0, so
+                # endpoint deltas under-count; per-pod increments lose at most the
+                # victim's final <=15s. New pods count from ~0 (= their in-window use).
+                # Without churn this sums to exactly the old two-snapshot delta.
+                cpu_ok, cpu_acc = bool(cpu_prev), 0
+                t_end = clock0 + args.duration
+                while True:
+                    remaining = t_end - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(15.0, remaining))
+                    cur = backend_cpu_by_pod()
+                    if not cur:
+                        continue  # transient kubelet error; resync on next sample
+                    if cpu_prev:
+                        for pod_name, usec in cur.items():
+                            prev_usec = cpu_prev.get(pod_name)
+                            cpu_acc += (
+                                max(0, usec - prev_usec)
+                                if prev_usec is not None
+                                else usec
+                            )
+                    cpu_prev = cur
+                ant1, clock1 = antagonist_core_sec(), time.monotonic()
+                nighthawk = (
+                    nighthawk_collect()
+                )  # drains the backlog; counters already taken
                 try:  # the rep's ingress counters; reset above, snapshotted after
                     stats = get("/stats", timeout=10)
                 except OSError:
@@ -399,18 +626,17 @@ def run(args, job):
                     ),
                     0.0,
                 )
-                if cpu0 is not None and cpu1 is not None and pool > 0 and summary["duration_s"] > 0:
+                if cpu_ok and pool > 0 and summary["duration_s"] > 0:
                     # Mean service-container CPU during the offered-load window, from the
-                    # kubelet usageCoreNanoSeconds counter (what `kubectl top` reads). The
-                    # snapshots bracket exactly the load: cpu0 at load start, cpu1 after
-                    # sleeping the load duration -- NOT at Job completion, which lags load
-                    # end by ~3x while Nighthawk drains the backend's backlog. Averaging
-                    # over that idle tail diluted a saturated fleet to ~38% of alloc.
-                    # Divided by the measured interval (~= duration). Each service is capped
-                    # at one core, so pct_alloc <= 100%. The antagonist burns in the service
-                    # cgroup, so it's counted here (real load) and reported separately.
+                    # kubelet usageCoreNanoSeconds counter (what `kubectl top` reads),
+                    # accumulated per pod (churn-safe, see the sampling loop). The window
+                    # brackets exactly the load -- NOT Job completion, which lags load end
+                    # by ~3x while Nighthawk drains the backlog (that dilution once read a
+                    # saturated fleet as ~38%). Each service is capped at one core, so
+                    # pct_alloc <= 100%. The antagonist burns in the service cgroup, so
+                    # it's counted here (real load) and reported separately.
                     window_s = clock1 - clock0
-                    cores = (cpu1 - cpu0) / 1e6 / window_s
+                    cores = cpu_acc / 1e6 / window_s
                     summary["backend_cpu"] = {
                         "cores": round(cores, 2),
                         "antagonist_cores": round((ant1 - ant0) / window_s, 2),
@@ -448,13 +674,57 @@ def main():
         type=int,
         help="run the seeded CPU antagonist for the span of the reps",
     )
+    runner.add_argument(
+        "--pod-chaos-seed",
+        type=int,
+        help="run seeded pod-churn (random pod-kills, Chaos Mesh) during the reps",
+    )
+    # Dynamic-load mode: a scalable Nighthawk Deployment driven by loadgen.py instead
+    # of one fixed-rps Job. Triggered by --load-profile or --base-rps; measured as a
+    # Prometheus time-series (time_series.csv) since the offered load is non-stationary.
+    runner.add_argument(
+        "--load-profile",
+        help="dynamic load: path to a 't_sec target_rps' schedule (ramps offered rps over the window)",
+    )
+    runner.add_argument(
+        "--base-rps",
+        type=int,
+        help="dynamic load: constant target rps when no --load-profile (use with --jitter-rps)",
+    )
+    runner.add_argument(
+        "--per-pod-rps",
+        type=int,
+        default=1000,
+        help="dynamic load: rps per Nighthawk replica (the kill/resurrect quantum)",
+    )
+    runner.add_argument(
+        "--jitter-rps",
+        type=int,
+        default=0,
+        help="dynamic load: seeded +/- jitter added to the target rps",
+    )
+    runner.add_argument(
+        "--jitter-interval",
+        type=float,
+        default=30.0,
+        help="dynamic load: seconds between jitter refreshes",
+    )
+    runner.add_argument(
+        "--loadgen-seed",
+        type=int,
+        default=0,
+        help="dynamic load: seed for the jitter RNG",
+    )
     sub.add_parser("down", help="delete the namespace")
     args = ap.parse_args()
 
     if args.cmd == "build":
         build(args.tag, args.push)
     elif args.cmd == "run":
-        run(args, render_nighthawk(args.rps, args.duration))
+        if args.load_profile is not None or args.base_rps is not None:
+            run_dynamic(args)
+        else:
+            run(args, render_nighthawk(args.rps, args.duration))
     else:
         sh("kubectl", "delete", "namespace", NS, "--ignore-not-found")
 
