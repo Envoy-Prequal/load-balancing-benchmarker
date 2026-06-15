@@ -39,6 +39,9 @@ in the ConfigMap with the Git host for your deploy key. If a local
 		- `topology` (string, default `reverse-proxy`) -> `reverse-proxy` (standalone ingress Envoy) or `sidecar` (collapsed caller+responder mesh on every pod); forwarded as `--topology` only when not the default.
 		- `commitSha` (string | null) -> if provided, server fetches and checks out that commit in detached HEAD.
 		- `branch` (string, default `main`) -> used when `commitSha` is empty; server checks out latest commit on `origin/<branch>`.
+		- `qRif` (number | null) -> per-run override of `envoy/prequal.json` `q_rif`, patched into the branch's config before it is applied.
+		- `loadProfile` (string | null) -> variable-rps schedule, one `t_sec rps` per line. When set, the run uses the dynamic multi-Nighthawk load generator (offered rps follows the profile, measured as a Prometheus time-series) instead of a fixed `rps`; defaults its harness to the loadgen branch.
+		- `perPodRps` (number | null) -> rps per Nighthawk replica (the kill/resurrect quantum) for a `loadProfile` run.
 	- Handling details:
 		- Requests are serialized through a queue so only one benchmark runs at a time.
 		- Server runs `git fetch --tags origin` once per request and prunes local history before checkout.
