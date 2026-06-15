@@ -30,6 +30,7 @@ const CERT_PATH = process.env.CERT_PATH || path.join(process.cwd(), "certs", "fu
 const DEFAULT_PROFILE = "realistic";
 const DEFAULT_POLICY = "prequal";
 const DEFAULT_BRANCH = "main";
+const DEFAULT_TOPOLOGY = "reverse-proxy"; // vs "sidecar" (collapsed caller+responder mesh)
 
 // The benchmark executes on the k3s testbed; BENCH_HOST is the ssh destination of its
 // control node (see ssh_config for the host entry and key).
@@ -101,11 +102,12 @@ function jobPhase(phase) {
 function finishJob(phase, error) {
   if (job) { job.phase = phase; job.endedAt = Date.now(); job.error = error || null; }
 }
-function estimateTotalSec({ reps, duration } = {}) {
+function estimateTotalSec({ reps, duration, topology } = {}) {
   const r = Number(reps) || 1;
   const d = Number(duration) || 60;
-  // checkout+build, then per-rep (nighthawk + fresh-fleet reset), then collect.
-  return 150 + r * (d + 180) + 45;
+  const caps = topology === "sidecar" ? 2 : 1; // sidecar drives one Nighthawk per capability
+  // checkout+build, then per-rep (caps × nighthawk + fresh-fleet reset), then collect.
+  return 150 + r * (caps * d + 180) + 45;
 }
 
 // --- scheduled-run queue -----------------------------------------------------
@@ -209,6 +211,7 @@ async function executeRun(params) {
       JSON.stringify({
         policy: params.policy, profile: params.profile, commitSha: params.commitSha,
         branch: params.commitSha ? null : params.branch,
+        topology: params.topology,
         rps: params.rps, reps: params.reps, duration: params.duration,
         antagonistSeed: params.antagonistSeed, podChaosSeed: params.podChaosSeed ?? null,
         submittedBy: job && job.submittedBy,
@@ -338,8 +341,8 @@ async function gitCheckout(commitSha, branch = DEFAULT_BRANCH, harnessRef) {
   }
 }
 
-async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, duration, antagonistSeed, podChaosSeed, harnessRef }) {
-  logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}, harnessRef=${harnessRef || HARNESS_REF}`);
+async function runBenchmark({ policy, profile, commitSha, branch, topology, reps, rps, duration, antagonistSeed, podChaosSeed, harnessRef }) {
+  logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}, topology=${topology}, harnessRef=${harnessRef || HARNESS_REF}`);
   logWithTimestamp("Checking out commit...");
   logLine(`── checkout & assemble tree (${commitSha || branch} @ harness ${harnessRef || HARNESS_REF}) ──`);
   await gitCheckout(commitSha, branch, harnessRef);
@@ -368,6 +371,7 @@ async function runBenchmark({ policy, profile, commitSha, branch, reps, rps, dur
   try {
     const { stdout } = await runRemote(
       "run", "--policy", policy, "--profile", profile, "--image-tag", sha,
+      ...(topology && topology !== "reverse-proxy" ? ["--topology", topology] : []),
       ...(reps ? ["--reps", String(reps)] : []),
       ...(rps ? ["--rps", String(rps)] : []),
       ...(duration ? ["--duration", String(duration)] : []),
@@ -422,7 +426,9 @@ async function renamePrequalResults(latestPath) {
   return targetPath;
 }
 
-const RESULT_MARKERS = ["rep(s) in ", "results in ", "Errored, find error log in "];
+// "cap(s) in " catches the sidecar run's tail line (`… rep(s) x N cap(s) in <dir>`),
+// which does not contain the reverse-proxy "rep(s) in " substring.
+const RESULT_MARKERS = ["rep(s) in ", "cap(s) in ", "results in ", "Errored, find error log in "];
 
 async function getLatestResultPath(benchmarkOutput) {
   for (const line of (benchmarkOutput?.split(/\r?\n/) || []).reverse()) {
@@ -474,17 +480,33 @@ function parseRunDir(name) {
   return { policy, sha, profile, isoTime: iso || null };
 }
 
+// Collect every <filename> a run produced, descending through the per-rep (rep*) and
+// per-capability (cap-*) directory layers the topologies use: reverse-proxy writes
+// rep*/<filename> (or <filename> at the root for a single rep); sidecar nests one level
+// deeper — rep*/cap-*/<filename> (or cap-*/<filename> single-rep). Each file is one
+// measurement, so the caller aggregates across reps and (for sidecar) capabilities.
+function collectRunFiles(dir, filename) {
+  const out = [];
+  const walk = (d, depth) => {
+    const f = path.join(d, filename);
+    if (fs.existsSync(f)) out.push(f);
+    if (depth === 0) return;
+    let entries;
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.isDirectory() && (/^rep/.test(e.name) || /^cap-/.test(e.name))) {
+        walk(path.join(d, e.name), depth - 1);
+      }
+    }
+  };
+  walk(dir, 2);
+  return out;
+}
+
 // Aggregate a run's per-rep summary.json files into mean latency + error rate.
 function aggregateRun(dir) {
-  let files;
-  try {
-    const reps = fs.readdirSync(dir, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && /^rep/.test(e.name))
-      .map((e) => path.join(dir, e.name, "summary.json"));
-    files = reps.length ? reps : [path.join(dir, "summary.json")];
-  } catch {
-    return null;
-  }
+  const files = collectRunFiles(dir, "summary.json");
+  if (!files.length) return null;
   const acc = { p50: [], p95: [], p99: [], p999: [] };
   const cpuAcc = [];
   let sent = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, n = 0;
@@ -524,15 +546,7 @@ function aggregateRun(dir) {
 // nighthawk.json (requests_per_second x concurrency) so older runs still show it.
 function runRps(dir, metaRps) {
   if (metaRps != null) return metaRps;
-  let files;
-  try {
-    const reps = fs.readdirSync(dir, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && /^rep/.test(e.name))
-      .map((e) => path.join(dir, e.name, "nighthawk.json"));
-    files = reps.length ? reps : [path.join(dir, "nighthawk.json")];
-  } catch {
-    return null;
-  }
+  const files = collectRunFiles(dir, "nighthawk.json");
   const num = (x) => (x && typeof x === "object" ? Number(x.value) : Number(x));
   for (const f of files) {
     try {
@@ -582,6 +596,7 @@ app.get("/results.json", (req, res) => {
       return {
         name, ...parsed, ...(aggregateRun(dir) || { reps: 0 }),
         branch: (meta && meta.branch) || null,
+        topology: (meta && meta.topology) || null,
         submittedBy: (meta && meta.submittedBy) || null,
         rps: runRps(dir, meta && meta.rps),
         // null = unknown (pre-meta run); else {on, seed} from the recorded params
@@ -838,6 +853,7 @@ app.get("/", (req, res) => {
             <div class="field"><label for="antagonistSeed">Antagonist seed</label><input id="antagonistSeed" type="number" placeholder="off" /></div>
             <div class="field"><label for="podChaosSeed">Pod chaos seed</label><input id="podChaosSeed" type="number" placeholder="off" /></div>
             <div class="field"><label for="harnessRef">Harness ref</label><input id="harnessRef" placeholder="origin/main (default)" /></div>
+            <div class="field"><label for="topology">Topology</label><select id="topology"><option value="reverse-proxy">reverse-proxy</option><option value="sidecar">sidecar</option></select></div>
           </div>
           <div class="actions">
             <button class="primary" type="submit" id="run-btn">Schedule Benchmark</button>
@@ -924,6 +940,7 @@ app.get("/", (req, res) => {
         function paramsLine(q){
           if(!q) return "";
           var bits=[];
+          if(q.topology==="sidecar") bits.push("sidecar");
           if(q.rps!=null) bits.push(q.rps+" rps");
           bits.push((q.reps||1)+"×"+(q.duration||60)+"s");
           bits.push(q.antagonistSeed!=null ? ("antagonist seed "+q.antagonistSeed) : "no antagonist");
@@ -948,6 +965,7 @@ app.get("/", (req, res) => {
           if(progParams){
             var pa=p.params||{}, pp=[];
             if(pa.policy) pp.push(pa.policy);
+            if(pa.topology==="sidecar") pp.push("sidecar");
             pp.push(pa.commitSha? pa.commitSha.slice(0,8) : (pa.branch||"main"));
             if(pa.rps!=null) pp.push(pa.rps+" rps");
             pp.push((pa.reps||1)+"×"+(pa.duration||60)+"s");
@@ -1082,6 +1100,7 @@ app.get("/", (req, res) => {
           function v(id){ return ($(id).value||"").trim(); }
           function n(id){ var x=$(id).value; return x===""? null : Number(x); }
           return { policy:v("policy"), profile:v("profile"), commitSha:v("commitSha")||null, branch:v("branch"),
+            topology:v("topology")||"reverse-proxy",
             reps:n("reps")||null, rps:n("rps")||null, duration:n("duration")||null,
             antagonistSeed: $("antagonistSeed").value===""? null : Number($("antagonistSeed").value),
             podChaosSeed: $("podChaosSeed").value===""? null : Number($("podChaosSeed").value),
@@ -1108,6 +1127,7 @@ app.get("/", (req, res) => {
           var card=document.createElement("div"); card.className="run"+(latest?" latest":"");
           var head=document.createElement("div"); head.className="run-head";
           var b=document.createElement("span"); b.className="badge"+(latest?" latest-b":""); b.textContent=r.policy||"run"; head.appendChild(b);
+          if(r.topology==="sidecar"){ var tb=document.createElement("span"); tb.className="badge branch-b"; tb.textContent="sidecar"; head.appendChild(tb); }
           if(r.branch){ var bb=document.createElement("span"); bb.className="badge branch-b"; bb.textContent=r.branch; head.appendChild(bb); }
           if(r.submittedBy){ var sb=document.createElement("span"); sb.className="badge by-b"; sb.textContent=r.submittedBy; head.appendChild(sb); }
           if(r.antagonist){
@@ -1214,6 +1234,7 @@ app.post("/bench", async (req, res) => {
     profile: req.body?.profile || DEFAULT_PROFILE,
     commitSha: req.body?.commitSha || null,
     branch: req.body?.branch || DEFAULT_BRANCH,
+    topology: req.body?.topology || DEFAULT_TOPOLOGY,
     reps: req.body?.reps || null,
     rps: req.body?.rps || null,
     duration: req.body?.duration || null,

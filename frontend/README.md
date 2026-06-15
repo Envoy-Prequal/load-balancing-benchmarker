@@ -36,6 +36,7 @@ in the ConfigMap with the Git host for your deploy key. If a local
 	- JSON body:
 		- `policy` (string, default `prequal`) -> forwarded as `--policy` to `python bench/run.py --extensive`.
 		- `profile` (string, default `realistic`) -> forwarded as `--profile` to `python bench/run.py --extensive`.
+		- `topology` (string, default `reverse-proxy`) -> `reverse-proxy` (standalone ingress Envoy) or `sidecar` (collapsed caller+responder mesh on every pod); forwarded as `--topology` only when not the default.
 		- `commitSha` (string | null) -> if provided, server fetches and checks out that commit in detached HEAD.
 		- `branch` (string, default `main`) -> used when `commitSha` is empty; server checks out latest commit on `origin/<branch>`.
 	- Handling details:
