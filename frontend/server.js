@@ -48,6 +48,10 @@ const HARNESS_REPO =
 // Unspecified harness ref always resolves to main HEAD (freshly fetched per run);
 // override per-run with the `harnessRef` field.
 const HARNESS_REF = "origin/main";
+// Variable-rps (dynamic load) runs need the harness that has run_dynamic + loadgen.py
+// + the nighthawk Deployment. Until that's merged to harness main, a load-profile run
+// defaults its harness to this branch (still overridable via the harnessRef field).
+const LOADGEN_HARNESS_REF = "origin/multi-nighthawk-loadgen";
 const HARNESS_REPO_DIR = path.join(process.cwd(), "harness");
 const HARNESS_OVERLAY = ["bench", "deploy"]; // merged onto the 19b checkout (no --delete)
 
@@ -341,11 +345,29 @@ async function gitCheckout(commitSha, branch = DEFAULT_BRANCH, harnessRef) {
   }
 }
 
-async function runBenchmark({ policy, profile, commitSha, branch, topology, reps, rps, duration, antagonistSeed, podChaosSeed, harnessRef }) {
-  logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}, topology=${topology}, harnessRef=${harnessRef || HARNESS_REF}`);
+async function runBenchmark({ policy, profile, commitSha, branch, topology, reps, rps, duration, antagonistSeed, podChaosSeed, harnessRef, loadProfile, perPodRps, qRif }) {
+  // A load profile (variable rps over time) selects the dynamic run path, which needs
+  // the loadgen harness; fall back to it when no harnessRef was given explicitly.
+  const dynamic = !!(loadProfile && loadProfile.trim());
+  const effHarnessRef = harnessRef || (dynamic ? LOADGEN_HARNESS_REF : null);
+  logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}, topology=${topology}, harnessRef=${effHarnessRef || HARNESS_REF}${dynamic ? " [variable-rps]" : ""}${qRif != null ? ` q_rif=${qRif}` : ""}`);
   logWithTimestamp("Checking out commit...");
-  logLine(`── checkout & assemble tree (${commitSha || branch} @ harness ${harnessRef || HARNESS_REF}) ──`);
-  await gitCheckout(commitSha, branch, harnessRef);
+  logLine(`── checkout & assemble tree (${commitSha || branch} @ harness ${effHarnessRef || HARNESS_REF}) ──`);
+  await gitCheckout(commitSha, branch, effHarnessRef);
+
+  // Per-run LB config override: patch only the given keys into the branch's prequal.json
+  // before it is synced and applied as the ConfigMap (and read back for the run's meta).
+  if (qRif != null) {
+    const pj = path.join(REPO_DIR, "envoy", "prequal.json");
+    const cfg = JSON.parse(fs.readFileSync(pj, "utf-8"));
+    cfg.q_rif = Number(qRif);
+    fs.writeFileSync(pj, JSON.stringify(cfg, null, 2) + "\n");
+    logLine(`── override q_rif=${cfg.q_rif} in prequal.json ──`);
+  }
+  // Materialise the variable-rps schedule where run_k8s --load-profile expects it.
+  if (dynamic) {
+    fs.writeFileSync(path.join(REPO_DIR, "deploy", "chaos", "gui-profile.txt"), loadProfile.trim() + "\n");
+  }
 
   const sha = await getCurrentCommitSha();
 
@@ -373,7 +395,10 @@ async function runBenchmark({ policy, profile, commitSha, branch, topology, reps
       "run", "--policy", policy, "--profile", profile, "--image-tag", sha,
       ...(topology && topology !== "reverse-proxy" ? ["--topology", topology] : []),
       ...(reps ? ["--reps", String(reps)] : []),
-      ...(rps ? ["--rps", String(rps)] : []),
+      ...(dynamic
+        ? ["--load-profile", `${REMOTE_REPO}/deploy/chaos/gui-profile.txt`,
+           ...(perPodRps ? ["--per-pod-rps", String(perPodRps)] : [])]
+        : (rps ? ["--rps", String(rps)] : [])),
       ...(duration ? ["--duration", String(duration)] : []),
       ...(antagonistSeed != null ? ["--antagonist-seed", String(antagonistSeed)] : []),
       ...(podChaosSeed != null ? ["--pod-chaos-seed", String(podChaosSeed)] : []),
@@ -854,6 +879,9 @@ app.get("/", (req, res) => {
             <div class="field"><label for="podChaosSeed">Pod chaos seed</label><input id="podChaosSeed" type="number" placeholder="off" /></div>
             <div class="field"><label for="harnessRef">Harness ref</label><input id="harnessRef" placeholder="origin/main (default)" /></div>
             <div class="field"><label for="topology">Topology</label><select id="topology"><option value="reverse-proxy">reverse-proxy</option><option value="sidecar">sidecar</option></select></div>
+            <div class="field"><label for="qRif">q_rif override</label><input id="qRif" type="number" step="0.05" min="0" max="1" placeholder="branch default" /></div>
+            <div class="field"><label for="perPodRps">Per-pod RPS</label><input id="perPodRps" type="number" min="1" placeholder="250 (variable-rps)" /></div>
+            <div class="field" style="grid-column:1/-1"><label for="loadProfile">Load profile — variable RPS, one "t_sec rps" per line (blank = fixed Aggregate RPS)</label><textarea id="loadProfile" rows="4" style="width:100%;font-family:monospace" placeholder="0 1000&#10;180 3700&#10;360 2000&#10;540 1000"></textarea></div>
           </div>
           <div class="actions">
             <button class="primary" type="submit" id="run-btn">Schedule Benchmark</button>
@@ -1104,7 +1132,8 @@ app.get("/", (req, res) => {
             reps:n("reps")||null, rps:n("rps")||null, duration:n("duration")||null,
             antagonistSeed: $("antagonistSeed").value===""? null : Number($("antagonistSeed").value),
             podChaosSeed: $("podChaosSeed").value===""? null : Number($("podChaosSeed").value),
-            harnessRef: v("harnessRef")||null };
+            harnessRef: v("harnessRef")||null,
+            qRif: n("qRif"), perPodRps: n("perPodRps"), loadProfile: v("loadProfile")||null };
         }
         var rOffset=0, rTotal=null, rLoading=false, rDone=false, PAGE=12;
         function relTime(iso){
@@ -1241,6 +1270,9 @@ app.post("/bench", async (req, res) => {
     antagonistSeed: req.body?.antagonistSeed ?? null,
     podChaosSeed: req.body?.podChaosSeed ?? null,
     harnessRef: req.body?.harnessRef || null, // per-run harness branch; null => HARNESS_REF
+    loadProfile: req.body?.loadProfile || null, // variable-rps schedule ("t_sec rps" lines); presence => dynamic run
+    perPodRps: req.body?.perPodRps || null,     // rps per Nighthawk replica (dynamic load quantum)
+    qRif: req.body?.qRif ?? null,               // per-run override of envoy/prequal.json q_rif
   };
 
   // async=1 (the web UI) enqueues and returns 202 immediately. The default is a
@@ -1307,10 +1339,11 @@ async function cancelActiveRun() {
       // finally blocks — reap the chaos children explicitly (SIGTERM runs their own
       // CR cleanup) and clear their CRs as backstop, or they keep stressing/killing
       // pods into the NEXT run for up to their --duration.
-      'pkill -TERM -f "chaos/antagonist[.]py"; pkill -TERM -f "chaos/reaper[.]py"; ' +
+      'pkill -TERM -f "chaos/antagonist[.]py"; pkill -TERM -f "chaos/reaper[.]py"; pkill -TERM -f "chaos/loadgen[.]py"; ' +
       'kubectl -n prequal delete stresschaos -l antagonist=1 --ignore-not-found --wait=false >/dev/null 2>&1; ' +
       'kubectl -n prequal delete podchaos -l reaper=1 --ignore-not-found --wait=false >/dev/null 2>&1; ' +
       'kubectl -n prequal delete job nighthawk --ignore-not-found >/dev/null 2>&1; ' +
+      'kubectl -n prequal delete deploy nighthawk-gen --ignore-not-found >/dev/null 2>&1; ' +
       'fuser -k 9901/tcp >/dev/null 2>&1; true']);
     c.on("close", resolve); c.on("error", resolve);
   });
