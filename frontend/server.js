@@ -733,9 +733,10 @@ app.get("/", (req, res) => {
       .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px}
       .field label{display:block;font-weight:600;font-size:11px;color:var(--muted);
         margin-bottom:5px;text-transform:uppercase;letter-spacing:.04em}
-      .field input{width:100%;padding:9px 11px;font-size:14px;border:1px solid var(--border);
+      .field input,.field select{width:100%;padding:9px 11px;font-size:14px;border:1px solid var(--border);
         border-radius:8px;background:#fff;color:var(--ink);transition:border-color .15s,box-shadow .15s}
-      .field input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,70,229,.15)}
+      .field select{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%2364748b' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center;padding-right:28px;cursor:pointer}
+      .field input:focus,.field select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,70,229,.15)}
       .field input::placeholder{color:#cbd5e1}
       .actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px;align-items:center}
       button,.btn-link{font:inherit;font-size:14px;font-weight:600;padding:10px 16px;border-radius:9px;
