@@ -374,10 +374,13 @@ async function runBenchmark({ policy, profile, commitSha, branch, topology, reps
   // Sync the checked-out tree to a dedicated remote tree, build sha-tagged images
   // into the testbed registry, then bench them. Cargo.lock is excluded from
   // --delete because it is gitignored upstream but required by the image build.
+  // bench/results is excluded so this code sync NEVER deletes results the runner
+  // wrote on the bench host: without it, --delete mirrored the pod's (results-less)
+  // tree onto the host and wiped any run not yet pulled back — durability bug.
   logWithTimestamp(`Syncing tree to ${BENCH_HOST}:${REMOTE_REPO}...`);
   logLine(`── sync tree to ${BENCH_HOST}:${REMOTE_REPO} ──`);
   await execFileAsync("rsync", [
-    "-a", "--delete", "--exclude", ".git", "--exclude", "Cargo.lock",
+    "-a", "--delete", "--exclude", ".git", "--exclude", "Cargo.lock", "--exclude", "bench/results",
     "-e", `ssh ${SSH_OPTS.join(" ")}`,
     `${REPO_DIR}/`, `${BENCH_HOST}:${REMOTE_REPO}/`,
   ]);
