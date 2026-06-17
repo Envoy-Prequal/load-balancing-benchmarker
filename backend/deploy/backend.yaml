@@ -38,12 +38,12 @@ spec:
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "100000" }
-            - { name: HASH_CALCULATIONS_SD, value: "20000" }
-            - { name: RANDOM_ARRAY_ACCESSES, value: "100" }
-            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "20" }
-            - { name: IO_OPERATIONS, value: "2" }
-            - { name: IO_OPERATIONS_SD, value: "1" }
+            - { name: HASH_CALCULATIONS, value: "171943" }
+            - { name: HASH_CALCULATIONS_SD, value: "34389" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "172" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "34" }
+            - { name: IO_OPERATIONS, value: "3" }
+            - { name: IO_OPERATIONS_SD, value: "2" }
         - name: responder
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
@@ -81,11 +81,11 @@ spec:
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "200000" }
-            - { name: HASH_CALCULATIONS_SD, value: "40000" }
-            - { name: RANDOM_ARRAY_ACCESSES, value: "200" }
-            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
-            - { name: IO_OPERATIONS, value: "4" }
+            - { name: HASH_CALCULATIONS, value: "243164" }
+            - { name: HASH_CALCULATIONS_SD, value: "48633" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "243" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "49" }
+            - { name: IO_OPERATIONS, value: "5" }
             - { name: IO_OPERATIONS_SD, value: "2" }
         - name: responder
           image: prequal-backend:dev
@@ -124,12 +124,12 @@ spec:
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "400000" }
-            - { name: HASH_CALCULATIONS_SD, value: "80000" }
-            - { name: RANDOM_ARRAY_ACCESSES, value: "400" }
-            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "80" }
-            - { name: IO_OPERATIONS, value: "8" }
-            - { name: IO_OPERATIONS_SD, value: "4" }
+            - { name: HASH_CALCULATIONS, value: "343886" }
+            - { name: HASH_CALCULATIONS_SD, value: "68777" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "344" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "69" }
+            - { name: IO_OPERATIONS, value: "7" }
+            - { name: IO_OPERATIONS_SD, value: "3" }
         - name: responder
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
