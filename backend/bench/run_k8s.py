@@ -246,6 +246,33 @@ def reset_backends(image_tag):
         kubectl("rollout", "status", f"deploy/{dep}", "--timeout=600s", timeout=660)
 
 
+def drain_backends(timeout=180):
+    """Between reps WITHOUT recreating the fleet: stop residual load and wait for the
+    backend in-flight queues to drain so reps don't overlap. Recreating the fleet per rep
+    (reset_backends) costs a full scale-to-0 + delete + rollout (~2-3 min) every rep, which
+    dominates multi-rep wall-clock; instead the fleet persists, any leftover generator is
+    scaled to 0, and we poll the fleet's total in-flight (sum of responder RIF) until it
+    settles near zero -- i.e. timed-out requests have finished computing and the backlog is
+    gone. The probe pool ages out (max_age_ms) during the wait, and the next rep's
+    /reset_counters zeroes the LB-side counters, so the next rep is still an independent
+    sample. Best-effort throughout: a Prometheus miss reads as drained, and on timeout we
+    log and proceed rather than block the queue."""
+    kubectl("delete", "job", "nighthawk", "--ignore-not-found", check=False)
+    # fixed-rps path has no generator deploy (it uses a Job); dynamic path scales its own
+    # nighthawk-gen to 0 on exit -- this is a tolerant backstop for any residual load.
+    kubectl("scale", "deploy/nighthawk-gen", "--replicas=0", check=False)
+    deadline = time.monotonic() + timeout
+    low = 0
+    while time.monotonic() < deadline:
+        rif = prom_query("sum(envoy_dynamicmodulescustom_prequal_responder_rif)")
+        # two consecutive near-zero reads => backlog truly cleared, not a transient dip
+        low = low + 1 if (rif is None or rif <= 1.0) else 0
+        if low >= 2:
+            return
+        time.sleep(3)
+    print(f"drain: in-flight did not settle within {timeout}s; proceeding anyway")
+
+
 @contextmanager
 def port_forward(target, *ports):
     # an orphaned forward from a killed run would block the bind
@@ -513,11 +540,14 @@ def run_dynamic(args):
     # wait_healthy() (inside wait_fleet) reads the ingress admin via this forward, and
     # the Prometheus offered/error rates are LB-side, so the forward spans the reps.
     with port_forward("svc/ingress", "9901:9901"):
+        # Deploy the fleet ONCE (see run()); reps stay independent via drain_backends().
+        reset_backends(args.image_tag)
+        replicas = wait_fleet(int(backend_pool_cores()))
         for i in range(reps):
             dest = out_dir / f"rep{i:02d}" if reps > 1 else out_dir
             dest.mkdir(parents=True, exist_ok=True)
-            reset_backends(args.image_tag)
-            replicas = wait_fleet(int(backend_pool_cores()))
+            if i > 0:
+                drain_backends()  # clear the previous rep's backlog so reps don't overlap
             with (
                 antagonist(args.antagonist_seed, args.duration + 120, dest),
                 reaper(args.pod_chaos_seed, args.duration + 120, dest),
@@ -561,15 +591,19 @@ def run(args, job):
 
     replicas = 0
     with port_forward("svc/ingress", "9901:9901"):
+        # Deploy the backend fleet ONCE, not per rep: a full scale-to-0 + delete + rollout
+        # each rep cost ~2-3 min and dominated multi-rep wall-clock. The fleet persists;
+        # reps stay independent via drain_backends() (stop load + wait the in-flight queues
+        # to clear) + the per-rep /reset_counters below. The antagonist/reaper still restart
+        # per rep (reseeded identically; the reaper's kills are self-healed by the deploy).
+        reset_backends(args.image_tag)
+        pool = backend_pool_cores()
+        replicas = wait_fleet(int(pool))
         for i in range(reps):
             dest = out_dir / f"rep{i:02d}" if reps > 1 else out_dir
             dest.mkdir(parents=True, exist_ok=True)
-            # A fresh fleet PER REP: backend heap/queue/ghost-work never carry across
-            # reps, so each rep is an independent sample. The antagonist restarts too
-            # (the pods it stresses are new each rep) and is reseeded identically.
-            reset_backends(args.image_tag)
-            pool = backend_pool_cores()
-            replicas = wait_fleet(int(pool))
+            if i > 0:
+                drain_backends()  # clear the previous rep's backlog so reps don't overlap
             with (
                 antagonist(args.antagonist_seed, args.duration + 120, dest),
                 reaper(args.pod_chaos_seed, args.duration + 120, dest),
