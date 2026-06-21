@@ -554,10 +554,26 @@ function aggregateRun(dir) {
   }
   if (!n) return null;
   const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  // Per-metric sample statistics across reps. ci95 uses Student's t (small n); a single
+  // rep has no spread so std/ci95 are 0. Surfaced as `stats` for the UI and API; the flat
+  // mean fields (p50/p99/...) are kept unchanged for backward compatibility.
+  const T95 = { 1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228 };
+  const statsOf = (a) => {
+    const m = a.length;
+    if (!m) return null;
+    const mu = a.reduce((x, y) => x + y, 0) / m;
+    const sorted = [...a].sort((x, y) => x - y);
+    const median = m % 2 ? sorted[(m - 1) / 2] : (sorted[m / 2 - 1] + sorted[m / 2]) / 2;
+    const variance = m > 1 ? a.reduce((s, x) => s + (x - mu) * (x - mu), 0) / (m - 1) : 0;
+    const std = Math.sqrt(variance);
+    const ci95 = m > 1 ? ((T95[m - 1] || 1.96) * std) / Math.sqrt(m) : 0;
+    return { n: m, mean: mu, std, ci95, median, min: sorted[0], max: sorted[m - 1], cv: mu ? std / mu : 0 };
+  };
   const responses = r2 + r3 + r4 + r5;
   return {
     reps: n,
     p50: mean(acc.p50), p95: mean(acc.p95), p99: mean(acc.p99), p999: mean(acc.p999),
+    stats: { p50: statsOf(acc.p50), p95: statsOf(acc.p95), p99: statsOf(acc.p99), p999: statsOf(acc.p999), cpu: statsOf(cpuAcc) },
     // Real error rate: non-2xx *responses* over responses received. The old
     // (upstream_rq_total - http_2xx) counted requests still in flight when the test
     // window closed (≈ rps × mean-latency) as errors, badly inflating it under load.
@@ -901,6 +917,11 @@ app.get("/", (req, res) => {
       .metric{background:var(--bg);border-radius:7px;padding:7px 9px;text-align:center}
       .metric .mv{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums}
       .metric .ml{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:1px}
+      .metric .msub{font-size:9px;color:var(--muted);font-variant-numeric:tabular-nums;margin-top:1px}
+      .stattbl{width:100%;border-collapse:collapse;font-size:11px;margin-top:6px;font-variant-numeric:tabular-nums}
+      .stattbl th,.stattbl td{text-align:right;padding:2px 7px;border-bottom:1px solid var(--border)}
+      .stattbl th{color:var(--muted);font-weight:600}
+      .stattbl th:first-child,.stattbl td:first-child{text-align:left;color:var(--muted)}
       .metric.err .mv{color:var(--ok)} .metric.err.bad .mv{color:var(--err)}
       .run-params{margin-top:10px;border-top:1px solid var(--bg);padding-top:8px}
       .run-params summary{font-size:11px;color:var(--muted);cursor:pointer;text-transform:uppercase;letter-spacing:.04em;list-style:none;user-select:none}
@@ -1250,9 +1271,10 @@ app.get("/", (req, res) => {
           return Math.floor(s/86400)+"d ago";
         }
         function ms(v){ return v==null? "–" : (v>=1000? (v/1000).toFixed(2)+"s" : (Math.round(v*10)/10)+"ms"); }
-        function metric(label,val,cls){
+        function metric(label,val,cls,sub){
           var d=document.createElement("div"); d.className="metric"+(cls?" "+cls:"");
           var v=document.createElement("div"); v.className="mv"; v.textContent=val; d.appendChild(v);
+          if(sub){ var sv=document.createElement("div"); sv.className="msub"; sv.textContent=sub; d.appendChild(sv); }
           var l=document.createElement("div"); l.className="ml"; l.textContent=label; d.appendChild(l);
           return d;
         }
@@ -1274,13 +1296,15 @@ app.get("/", (req, res) => {
           card.appendChild(head);
           var mw=document.createElement("div"); mw.className="run-metrics";
           if(r.reps){
+            var st=r.stats||{};
+            function ci(s){ return (s&&s.n>1)? "±"+ms(s.ci95) : null; }
             if(r.dynamic && r.rpsMin!=null) mw.appendChild(metric("rps",r.rpsMin+"–"+r.rpsMax,"var"));
             else if(r.rps!=null) mw.appendChild(metric("rps",String(r.rps)));
-            if(r.cpu!=null) mw.appendChild(metric("cpu",Math.round(r.cpu)+"%"));
-            mw.appendChild(metric("p50",ms(r.p50)));
-            if(!r.dynamic) mw.appendChild(metric("p95",ms(r.p95)));
-            mw.appendChild(metric("p99",ms(r.p99)));
-            mw.appendChild(metric("p99.9",ms(r.p999)));
+            if(r.cpu!=null) mw.appendChild(metric("cpu",Math.round(r.cpu)+"%",null,(st.cpu&&st.cpu.n>1)?"±"+Math.round(st.cpu.ci95)+"%":null));
+            mw.appendChild(metric("p50",ms(r.p50),null,ci(st.p50)));
+            if(!r.dynamic) mw.appendChild(metric("p95",ms(r.p95),null,ci(st.p95)));
+            mw.appendChild(metric("p99",ms(r.p99),null,ci(st.p99)));
+            mw.appendChild(metric("p99.9",ms(r.p999),null,ci(st.p999)));
             mw.appendChild(metric("err",r.errPct==null?"–":r.errPct.toFixed(2)+"%","err"+(r.errPct>1?" bad":"")));
             if(r.dynamic && r.sumRifMax!=null) mw.appendChild(metric("max RIF",String(r.sumRifMax)));
             if(r.incompletePct!=null && r.incompletePct>=0.1) mw.appendChild(metric("unfin",r.incompletePct.toFixed(1)+"%"));
@@ -1289,6 +1313,21 @@ app.get("/", (req, res) => {
             var none=document.createElement("div"); none.className="ml"; none.textContent="no summary found"; mw.appendChild(none);
           }
           card.appendChild(mw);
+          if(r.reps>1 && r.stats){
+            var sdet=document.createElement("details"); sdet.className="run-params";
+            var ssum=document.createElement("summary"); ssum.textContent="rep stats (n="+r.reps+")"; sdet.appendChild(ssum);
+            var tbl=document.createElement("table"); tbl.className="stattbl";
+            tbl.innerHTML="<thead><tr><th>metric</th><th>mean</th><th>95% CI</th><th>median</th><th>min–max</th><th>CV</th></tr></thead>";
+            var tb=document.createElement("tbody");
+            [["p50","p50"],["p95","p95"],["p99","p99"],["p99.9","p999"],["cpu","cpu"]].forEach(function(row){
+              var s=r.stats[row[1]]; if(!s) return;
+              var u=row[1]==="cpu"? function(v){return Math.round(v)+"%";} : ms;
+              var tr=document.createElement("tr");
+              tr.innerHTML="<td>"+row[0]+"</td><td>"+u(s.mean)+"</td><td>±"+u(s.ci95)+"</td><td>"+u(s.median)+"</td><td>"+u(s.min)+"–"+u(s.max)+"</td><td>"+(s.cv*100).toFixed(1)+"%</td>";
+              tb.appendChild(tr);
+            });
+            tbl.appendChild(tb); sdet.appendChild(tbl); card.appendChild(sdet);
+          }
           if(r.dynamic){
             var ga=document.createElement("a"); ga.href="/graphs?run="+encodeURIComponent(r.name); ga.target="_blank";
             ga.textContent="📈 View graphs"; ga.style.cssText="display:inline-block;margin:2px 0 4px;font-size:12px;color:#6ab3ff;text-decoration:none";
