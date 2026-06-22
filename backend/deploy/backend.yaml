@@ -81,10 +81,10 @@ spec:
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "150000" }
-            - { name: HASH_CALCULATIONS_SD, value: "30000" }
-            - { name: RANDOM_ARRAY_ACCESSES, value: "150" }
-            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "30" }
+            - { name: HASH_CALCULATIONS, value: "200000" }
+            - { name: HASH_CALCULATIONS_SD, value: "40000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "200" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
         - name: responder
@@ -124,10 +124,10 @@ spec:
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "200000" }
-            - { name: HASH_CALCULATIONS_SD, value: "40000" }
-            - { name: RANDOM_ARRAY_ACCESSES, value: "200" }
-            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
+            - { name: HASH_CALCULATIONS, value: "400000" }
+            - { name: HASH_CALCULATIONS_SD, value: "80000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "400" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "80" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
         - name: responder
