@@ -42,8 +42,8 @@ spec:
             - { name: HASH_CALCULATIONS_SD, value: "20000" }
             - { name: RANDOM_ARRAY_ACCESSES, value: "100" }
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "20" }
-            - { name: IO_OPERATIONS, value: "2" }
-            - { name: IO_OPERATIONS_SD, value: "1" }
+            - { name: IO_OPERATIONS, value: "0" }
+            - { name: IO_OPERATIONS_SD, value: "0" }
         - name: responder
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
@@ -85,8 +85,8 @@ spec:
             - { name: HASH_CALCULATIONS_SD, value: "30000" }
             - { name: RANDOM_ARRAY_ACCESSES, value: "150" }
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "30" }
-            - { name: IO_OPERATIONS, value: "3" }
-            - { name: IO_OPERATIONS_SD, value: "1" }
+            - { name: IO_OPERATIONS, value: "0" }
+            - { name: IO_OPERATIONS_SD, value: "0" }
         - name: responder
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
@@ -128,8 +128,8 @@ spec:
             - { name: HASH_CALCULATIONS_SD, value: "40000" }
             - { name: RANDOM_ARRAY_ACCESSES, value: "200" }
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
-            - { name: IO_OPERATIONS, value: "4" }
-            - { name: IO_OPERATIONS_SD, value: "1" }
+            - { name: IO_OPERATIONS, value: "0" }
+            - { name: IO_OPERATIONS_SD, value: "0" }
         - name: responder
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
