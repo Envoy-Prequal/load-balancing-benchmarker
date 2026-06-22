@@ -22,6 +22,9 @@ static_resources:
                             prefix: "/"
                           route:
                             cluster: backend
+                            timeout: 0s   # disable Envoy's 15s default route timeout:
+                            # slow upstream responses return late (counted as latency)
+                            # instead of being cut to a 504 (counted as an error).
                 http_filters:
 ###HTTP_FILTER###
                   - name: envoy.filters.http.router
