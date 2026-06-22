@@ -22,6 +22,11 @@ static_resources:
                             prefix: "/"
                           route:
                             cluster: backend
+                            timeout: 90s   # high route timeout for pod-chaos runs:
+                            # well above the legitimate slow tail (~15s under collapse)
+                            # so live requests still complete, but dead-replica requests
+                            # (sent to a killed pod, no clean RST) error out instead of
+                            # hanging the run forever (as timeout: 0s would).
                 http_filters:
 ###HTTP_FILTER###
                   - name: envoy.filters.http.router
