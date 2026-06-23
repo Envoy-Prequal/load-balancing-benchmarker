@@ -32,14 +32,14 @@ spec:
         - name: service
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
-          command: ["node", "/app/dist/app.js"]
+          command: ["gunicorn", "--workers", "$(WORKER_POOL_SIZE)", "--bind", "0.0.0.0:3001", "--timeout", "300", "--chdir", "/app", "app:application"]
           resources:
             requests: { cpu: "1", memory: 1Gi }
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "100000" }
-            - { name: HASH_CALCULATIONS_SD, value: "20000" }
+            - { name: HASH_CALCULATIONS, value: "4000" }
+            - { name: HASH_CALCULATIONS_SD, value: "800" }
             - { name: RANDOM_ARRAY_ACCESSES, value: "100" }
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "20" }
             - { name: IO_OPERATIONS, value: "0" }
@@ -75,14 +75,14 @@ spec:
         - name: service
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
-          command: ["node", "/app/dist/app.js"]
+          command: ["gunicorn", "--workers", "$(WORKER_POOL_SIZE)", "--bind", "0.0.0.0:3001", "--timeout", "300", "--chdir", "/app", "app:application"]
           resources:
             requests: { cpu: "1", memory: 1Gi }
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "150000" }
-            - { name: HASH_CALCULATIONS_SD, value: "30000" }
+            - { name: HASH_CALCULATIONS, value: "6000" }
+            - { name: HASH_CALCULATIONS_SD, value: "1200" }
             - { name: RANDOM_ARRAY_ACCESSES, value: "150" }
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "30" }
             - { name: IO_OPERATIONS, value: "0" }
@@ -118,14 +118,14 @@ spec:
         - name: service
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
-          command: ["node", "/app/dist/app.js"]
+          command: ["gunicorn", "--workers", "$(WORKER_POOL_SIZE)", "--bind", "0.0.0.0:3001", "--timeout", "300", "--chdir", "/app", "app:application"]
           resources:
             requests: { cpu: "1", memory: 1Gi }
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "200000" }
-            - { name: HASH_CALCULATIONS_SD, value: "40000" }
+            - { name: HASH_CALCULATIONS, value: "8000" }
+            - { name: HASH_CALCULATIONS_SD, value: "1600" }
             - { name: RANDOM_ARRAY_ACCESSES, value: "200" }
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
             - { name: IO_OPERATIONS, value: "0" }
