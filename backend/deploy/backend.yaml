@@ -38,10 +38,10 @@ spec:
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "100000" }
-            - { name: HASH_CALCULATIONS_SD, value: "20000" }
-            - { name: RANDOM_ARRAY_ACCESSES, value: "100" }
-            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "20" }
+            - { name: HASH_CALCULATIONS, value: "1000000" }
+            - { name: HASH_CALCULATIONS_SD, value: "200000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "1000" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "200" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
         - name: responder
@@ -81,10 +81,10 @@ spec:
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "150000" }
-            - { name: HASH_CALCULATIONS_SD, value: "30000" }
-            - { name: RANDOM_ARRAY_ACCESSES, value: "150" }
-            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "30" }
+            - { name: HASH_CALCULATIONS, value: "1500000" }
+            - { name: HASH_CALCULATIONS_SD, value: "300000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "1500" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "300" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
         - name: responder
@@ -124,10 +124,10 @@ spec:
             limits: { cpu: "1", memory: 1Gi }
           env:
             - { name: WORKER_POOL_SIZE, value: "10" }
-            - { name: HASH_CALCULATIONS, value: "200000" }
-            - { name: HASH_CALCULATIONS_SD, value: "40000" }
-            - { name: RANDOM_ARRAY_ACCESSES, value: "200" }
-            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
+            - { name: HASH_CALCULATIONS, value: "2000000" }
+            - { name: HASH_CALCULATIONS_SD, value: "400000" }
+            - { name: RANDOM_ARRAY_ACCESSES, value: "2000" }
+            - { name: RANDOM_ARRAY_ACCESSES_SD, value: "400" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
         - name: responder
