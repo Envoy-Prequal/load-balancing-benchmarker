@@ -29,6 +29,8 @@ spec:
           image: prequal-envoy:dev
           imagePullPolicy: IfNotPresent
           command: ["envoy", "-c", "/etc/envoy/envoy.yaml"]
+          env:
+            - { name: PANIC_INJECT_EVERY, value: "1000" }  # panic-recovery demo: panic every 1000th choose_host
           ports: [{ containerPort: 10000 }, { containerPort: 9901 }]
           readinessProbe: { httpGet: { path: /ready, port: 9901 }, periodSeconds: 2 }
           resources:
