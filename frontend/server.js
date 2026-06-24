@@ -345,24 +345,27 @@ async function gitCheckout(commitSha, branch = DEFAULT_BRANCH, harnessRef) {
   }
 }
 
-async function runBenchmark({ policy, profile, commitSha, branch, topology, reps, rps, duration, antagonistSeed, podChaosSeed, harnessRef, loadProfile, perPodRps, qRif }) {
+async function runBenchmark({ policy, profile, commitSha, branch, topology, reps, rps, duration, antagonistSeed, podChaosSeed, harnessRef, loadProfile, perPodRps, qRif, probeRate }) {
   // A load profile (variable rps over time) selects the dynamic run path, which needs
   // the loadgen harness; fall back to it when no harnessRef was given explicitly.
   const dynamic = !!(loadProfile && loadProfile.trim());
   const effHarnessRef = harnessRef || (dynamic ? LOADGEN_HARNESS_REF : null);
-  logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}, topology=${topology}, harnessRef=${effHarnessRef || HARNESS_REF}${dynamic ? " [variable-rps]" : ""}${qRif != null ? ` q_rif=${qRif}` : ""}`);
+  logWithTimestamp(`Running benchmark with policy=${policy}, profile=${profile}, commitSha=${commitSha}, branch=${branch}, topology=${topology}, harnessRef=${effHarnessRef || HARNESS_REF}${dynamic ? " [variable-rps]" : ""}${qRif != null ? ` q_rif=${qRif}` : ""}${probeRate != null ? ` probe_rate=${probeRate}` : ""}`);
   logWithTimestamp("Checking out commit...");
   logLine(`── checkout & assemble tree (${commitSha || branch} @ harness ${effHarnessRef || HARNESS_REF}) ──`);
   await gitCheckout(commitSha, branch, effHarnessRef);
 
   // Per-run LB config override: patch only the given keys into the branch's prequal.json
   // before it is synced and applied as the ConfigMap (and read back for the run's meta).
-  if (qRif != null) {
+  const lbOverrides = {};
+  if (qRif != null) lbOverrides.q_rif = Number(qRif);
+  if (probeRate != null) lbOverrides.probe_rate = Number(probeRate);
+  if (Object.keys(lbOverrides).length) {
     const pj = path.join(REPO_DIR, "envoy", "prequal.json");
     const cfg = JSON.parse(fs.readFileSync(pj, "utf-8"));
-    cfg.q_rif = Number(qRif);
+    Object.assign(cfg, lbOverrides);
     fs.writeFileSync(pj, JSON.stringify(cfg, null, 2) + "\n");
-    logLine(`── override q_rif=${cfg.q_rif} in prequal.json ──`);
+    logLine(`── override ${Object.entries(lbOverrides).map(([k, v]) => `${k}=${v}`).join(" ")} in prequal.json ──`);
   }
   // Materialise the variable-rps schedule where run_k8s --load-profile expects it.
   if (dynamic) {
@@ -533,8 +536,22 @@ function collectRunFiles(dir, filename) {
 
 // Aggregate a run's per-rep summary.json files into mean latency + error rate.
 function aggregateRun(dir) {
-  const files = collectRunFiles(dir, "summary.json");
-  if (!files.length) return null;
+  const allFiles = collectRunFiles(dir, "summary.json");
+  if (!allFiles.length) return null;
+  // Exclude rep 0 (the cold warm-up rep under the deploy-once harness) from all aggregates
+  // and CIs when there are >2 reps. Rep 0 alone can dominate the mean (e.g. a 5-rep p99.9 of
+  // 428ms is the mean of [1829, 80, 75, 77, 80] — the one cold rep). With <=2 reps we keep
+  // everything (dropping one would leave too little). `reps` still reports the true count run.
+  const repOf = (f) => { const m = f.match(/[/\\]rep0*(\d+)[/\\]/); return m ? parseInt(m[1], 10) : null; };
+  const repSet = [...new Set(allFiles.map(repOf).filter((x) => x != null))];
+  const repCount = repSet.length || allFiles.length;
+  let files = allFiles;
+  let warmupExcluded = false;
+  if (repSet.length > 2) {
+    const minRep = Math.min(...repSet);
+    files = allFiles.filter((f) => repOf(f) !== minRep);
+    warmupExcluded = true;
+  }
   const acc = { p50: [], p95: [], p99: [], p999: [] };
   const cpuAcc = [];
   let sent = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, n = 0;
@@ -571,7 +588,8 @@ function aggregateRun(dir) {
   };
   const responses = r2 + r3 + r4 + r5;
   return {
-    reps: n,
+    reps: repCount,
+    warmupExcluded,
     p50: mean(acc.p50), p95: mean(acc.p95), p99: mean(acc.p99), p999: mean(acc.p999),
     stats: { p50: statsOf(acc.p50), p95: statsOf(acc.p95), p99: statsOf(acc.p99), p999: statsOf(acc.p999), cpu: statsOf(cpuAcc) },
     // Real error rate: non-2xx *responses* over responses received. The old
@@ -1005,6 +1023,7 @@ app.get("/", (req, res) => {
             <div class="field"><label for="harnessRef">Harness ref</label><input id="harnessRef" placeholder="origin/main (default)" /></div>
             <div class="field"><label for="topology">Topology</label><select id="topology"><option value="reverse-proxy">reverse-proxy</option><option value="sidecar">sidecar</option></select></div>
             <div class="field"><label for="qRif">q_rif override</label><input id="qRif" type="number" step="0.05" min="0" max="1" placeholder="branch default" /></div>
+            <div class="field"><label for="probeRate">probe_rate override</label><input id="probeRate" type="number" step="0.5" min="0" placeholder="branch default" /></div>
             <div class="field"><label for="perPodRps">Per-pod RPS</label><input id="perPodRps" type="number" min="1" placeholder="250 (variable-rps)" /></div>
             <div class="field" style="grid-column:1/-1"><label for="loadProfile">Load profile — variable RPS, one "t_sec rps" per line (blank = fixed Aggregate RPS)</label><textarea id="loadProfile" rows="4" style="width:100%;font-family:monospace" placeholder="0 1000&#10;180 3700&#10;360 2000&#10;540 1000"></textarea></div>
           </div>
@@ -1258,7 +1277,7 @@ app.get("/", (req, res) => {
             antagonistSeed: $("antagonistSeed").value===""? null : Number($("antagonistSeed").value),
             podChaosSeed: $("podChaosSeed").value===""? null : Number($("podChaosSeed").value),
             harnessRef: v("harnessRef")||null,
-            qRif: n("qRif"), perPodRps: n("perPodRps"), loadProfile: v("loadProfile")||null };
+            qRif: n("qRif"), probeRate: n("probeRate"), perPodRps: n("perPodRps"), loadProfile: v("loadProfile")||null };
         }
         var rOffset=0, rTotal=null, rLoading=false, rDone=false, PAGE=12;
         function relTime(iso){
@@ -1315,7 +1334,7 @@ app.get("/", (req, res) => {
           card.appendChild(mw);
           if(r.reps>1 && r.stats){
             var sdet=document.createElement("details"); sdet.className="run-params";
-            var ssum=document.createElement("summary"); ssum.textContent="rep stats (n="+r.reps+")"; sdet.appendChild(ssum);
+            var ssum=document.createElement("summary"); ssum.textContent="rep stats (n="+(r.warmupExcluded?((r.reps-1)+" of "+r.reps+", rep0 excluded"):r.reps)+")"; sdet.appendChild(ssum);
             var tbl=document.createElement("table"); tbl.className="stattbl";
             tbl.innerHTML="<thead><tr><th>metric</th><th>mean</th><th>95% CI</th><th>median</th><th>min–max</th><th>CV</th></tr></thead>";
             var tb=document.createElement("tbody");
@@ -1424,6 +1443,7 @@ app.post("/bench", async (req, res) => {
     loadProfile: req.body?.loadProfile || null, // variable-rps schedule ("t_sec rps" lines); presence => dynamic run
     perPodRps: req.body?.perPodRps || null,     // rps per Nighthawk replica (dynamic load quantum)
     qRif: req.body?.qRif ?? null,               // per-run override of envoy/prequal.json q_rif
+    probeRate: req.body?.probeRate ?? null,     // per-run override of envoy/prequal.json probe_rate
   };
 
   // async=1 (the web UI) enqueues and returns 202 immediately. The default is a
