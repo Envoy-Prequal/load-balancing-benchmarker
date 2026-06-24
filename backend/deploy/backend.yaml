@@ -44,6 +44,7 @@ spec:
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "20" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
+            - { name: FANOUT_DEGREE, value: "5" }
         - name: responder
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
@@ -87,6 +88,7 @@ spec:
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "30" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
+            - { name: FANOUT_DEGREE, value: "5" }
         - name: responder
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
@@ -130,6 +132,7 @@ spec:
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
+            - { name: FANOUT_DEGREE, value: "5" }
         - name: responder
           image: prequal-backend:dev
           imagePullPolicy: IfNotPresent
