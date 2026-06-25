@@ -74,6 +74,11 @@ static_resources:
       connect_timeout: 1s
       type: STRICT_DNS
       dns_lookup_family: V4_ONLY
+      circuit_breakers:                 # MUST match our ingress (bench/envoy.tmpl.yaml); the default
+        thresholds:                     # max_pending_requests=1024 is 16x lower and rejects bursts as
+          - max_connections: 16384      # pending-overflow 503s where ours absorbs them — a confound.
+            max_pending_requests: 16384
+            max_requests: 16384
       lb_policy: RANDOM
       load_assignment:
         cluster_name: backend
@@ -86,6 +91,11 @@ static_resources:
       connect_timeout: 1s
       type: STRICT_DNS
       dns_lookup_family: V4_ONLY
+      circuit_breakers:
+        thresholds:
+          - max_connections: 16384
+            max_pending_requests: 16384
+            max_requests: 16384
       load_assignment:
         cluster_name: backend_probe
         endpoints:
