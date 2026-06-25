@@ -1,0 +1,88 @@
+# Ingress for the `*-claude` policies (upstream prequal-k3s, by the foreign Claude agent).
+# Rendered into the `ingress-envoy` ConfigMap by run_k8s.py: ###LB_POLICY### <- the policy's
+# prefix (prequal | least_request | peak_ewma | random — the same .so serves all four),
+# ###BACKEND_ADDR### <- the headless backend Service FQDN.
+#
+# HTTP-filter dynamic module over TWO clusters (backend + backend_probe -> the same backends).
+# Config is paper §4 core. The two guards our prequal lacks are zeroed by DEFAULT so a
+# `prequal-claude` vs `prequal` run is apples-to-apples (pure §4 selection):
+#   error_rate_threshold: 0.0  (no §4.1 sinkhole-aversion; our prequal has none)
+#   idle_probe_interval_ms: 0  (no idle backstop; our prequal probes are query-driven only)
+# To exercise the module's full paper-faithful behavior instead, set them to 0.1 / 200.
+static_resources:
+  listeners:
+    - name: ingress
+      address: { socket_address: { address: 0.0.0.0, port_value: 10000 } }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress_http
+                route_config:
+                  virtual_hosts:
+                    - name: backend
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route: { cluster: backend }
+                http_filters:
+                  - name: envoy.filters.http.dynamic_modules
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+                      dynamic_module_config: { name: prequal }
+                      filter_name: prequal
+                      filter_config:
+                        "@type": type.googleapis.com/google.protobuf.StringValue
+                        value: |
+                          {
+                            "lb_policy_name": "###LB_POLICY###",
+                            "probe_cluster": "backend_probe",
+                            "probe_path": "/probe",
+                            "probe_authority": "prequal-probe",
+                            "probe_timeout_ms": 50,
+                            "probe_rate_per_query": 3.0,
+                            "idle_probe_interval_ms": 0,
+                            "max_probes": 16,
+                            "q_rif": 0.84,
+                            "max_probe_age_ms": 1000,
+                            "remove_rate": 1.0,
+                            "reuse_delta": 1.0,
+                            "error_rate_threshold": 0.0,
+                            "error_rate_ewma_alpha": 0.9,
+                            "least_request_choice_count": 2,
+                            "peak_ewma_decay_ms": 10000,
+                            "error_status_floor": 500,
+                            "override_host_strict": false
+                          }
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: backend
+      connect_timeout: 1s
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      lb_policy: RANDOM
+      load_assignment:
+        cluster_name: backend
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: ###BACKEND_ADDR###, port_value: 3000 }
+    - name: backend_probe
+      connect_timeout: 1s
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      lb_policy: RANDOM
+      load_assignment:
+        cluster_name: backend_probe
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: ###BACKEND_ADDR###, port_value: 3000 }
+admin:
+  address:
+    socket_address: { address: 0.0.0.0, port_value: 9901 }

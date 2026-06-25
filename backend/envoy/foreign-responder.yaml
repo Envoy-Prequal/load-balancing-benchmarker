@@ -1,0 +1,56 @@
+# Backend responder for the `*-claude` policies (the upstream prequal-k3s module by the
+# foreign Claude agent). Mounted as the `responder` ConfigMap in place of envoy/responder.yaml.
+# One listener on :3000 (the headless `backend` service port) handling real requests AND
+# /probe; the prequal_responder dynamic module stamps x-rif / x-prequal-latency-us /
+# x-prequal-host-id on every response. Forwards to the Node app on 127.0.0.1:3001.
+# host_id is computed from POD_IP/POD_PORT (injected via the downward API by run_k8s.py).
+static_resources:
+  listeners:
+    - name: backend_serving
+      address: { socket_address: { address: 0.0.0.0, port_value: 3000 } }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: backend
+                route_config:
+                  virtual_hosts:
+                    - name: app
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route: { cluster: localapp }
+                http_filters:
+                  - name: envoy.filters.http.dynamic_modules
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+                      dynamic_module_config: { name: prequal_responder }
+                      filter_name: prequal_responder
+                      filter_config:
+                        "@type": type.googleapis.com/google.protobuf.StringValue
+                        value: |
+                          {
+                            "probe_path": "/probe",
+                            "host_id": "",
+                            "window_size": 256,
+                            "rif_bucket": 1
+                          }
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: localapp
+      connect_timeout: 1s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: localapp
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 3001 }
+admin:
+  address:
+    socket_address: { address: 0.0.0.0, port_value: 9901 }

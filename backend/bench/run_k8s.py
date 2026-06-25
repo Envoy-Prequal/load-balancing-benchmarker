@@ -216,7 +216,86 @@ def render_manifest(path, tag):
     return text
 
 
-def reset_backends(image_tag):
+# --- foreign LB ("*-claude" policies) ---------------------------------------------------
+# The `*-claude` policies run the upstream prequal-k3s module (by the foreign Claude agent)
+# on OUR fleet: same backends/work, but the ingress and the backend responder sidecar are
+# swapped to the prebuilt prequal-k3s images + configs. Unlike our LB-policy module it is an
+# HTTP filter over two clusters with a header-piggyback responder. The .so are upstream
+# artifacts, so the images are built+pushed once (deploy/foreign/build.sh) and referenced by
+# a fixed tag rather than per-commit. `prequal-claude` -> lb_policy_name `prequal`; the same
+# .so also serves least_request/peak_ewma/random via the `<name>-claude` suffix.
+FOREIGN_SUFFIX = "-claude"
+FOREIGN_TAG = "dev"
+
+
+def is_foreign(policy):
+    return policy.endswith(FOREIGN_SUFFIX)
+
+
+def foreign_lb_name(policy):
+    return policy[: -len(FOREIGN_SUFFIX)]
+
+
+def foreign_image_ref(image):
+    return f"{REGISTRY}/{image}:{FOREIGN_TAG}"
+
+
+def responder_config(policy):
+    """Backend responder ConfigMap source: the foreign responder for *-claude, else ours."""
+    return ENVOY / ("foreign-responder.yaml" if is_foreign(policy) else "responder.yaml")
+
+
+def render_ingress_config(out_dir, policy):
+    """ingress-envoy ConfigMap source. Our policies use run.py's policy substitution;
+    *-claude renders the foreign HTTP-filter template (lb_policy_name + backend FQDN)."""
+    if not is_foreign(policy):
+        return render_ingress_envoy(out_dir, policy)
+    cfg = out_dir / "envoy.yaml"
+    cfg.write_text(
+        (ENVOY / "foreign-ingress.tmpl.yaml")
+        .read_text()
+        .replace("###LB_POLICY###", foreign_lb_name(policy))
+        .replace("###BACKEND_ADDR###", f"backend.{NS}.svc.cluster.local")
+    )
+    return cfg
+
+
+def render_ingress_manifest(image_tag, policy):
+    """ingress.yaml with the LB image swapped to the prebuilt foreign ingress for *-claude."""
+    text = render_manifest("ingress.yaml", image_tag)
+    if is_foreign(policy):
+        text = text.replace(
+            f"image: {image_ref('prequal-envoy', image_tag)}",
+            f"image: {foreign_image_ref('prequal-claude-ingress')}",
+        )
+    return text
+
+
+def render_backend(image_tag, policy):
+    """backend.yaml, with ONLY the responder sidecar swapped to the foreign responder for
+    *-claude (the `service`/app container stays ours) + the downward-API host-id env."""
+    text = render_manifest("backend.yaml", image_tag)
+    if is_foreign(policy):
+        ours = (
+            f'- name: responder\n          image: {image_ref("prequal-backend", image_tag)}\n'
+            f'          imagePullPolicy: IfNotPresent\n'
+            f'          command: ["envoy", "-c", "/etc/envoy/responder.yaml"]'
+        )
+        foreign = (
+            f'- name: responder\n          image: {foreign_image_ref("prequal-claude-responder")}\n'
+            f'          imagePullPolicy: IfNotPresent\n'
+            f'          command: ["envoy", "-c", "/etc/envoy/responder.yaml"]\n'
+            f'          env:\n'
+            f'            - {{ name: POD_IP, valueFrom: {{ fieldRef: {{ fieldPath: status.podIP }} }} }}\n'
+            f'            - {{ name: POD_PORT, value: "3000" }}'
+        )
+        if ours not in text:
+            raise RuntimeError("render_backend: responder container anchor not found (manifest drift?)")
+        text = text.replace(ours, foreign)
+    return text
+
+
+def reset_backends(image_tag, policy):
     """Bring up a fresh backend fleet (called per rep, so reps are independent).
     Backend state survives a rep — timed-out requests keep computing, so queues drain
     for minutes and overload leaves heaps near the memory limit — and a rolling image
@@ -238,7 +317,7 @@ def reset_backends(image_tag):
         check=False,
         timeout=240,
     )
-    kubectl("apply", "-f", "-", input=render_manifest("backend.yaml", image_tag))
+    kubectl("apply", "-f", "-", input=render_backend(image_tag, policy))
     for dep in tiers:
         # 600s, not 300s: all 27 pods restart at once on ~98%-packed nodes, so under
         # startup contention the slow tier can take >5 min to pass readiness; the old
@@ -519,12 +598,12 @@ def run_dynamic(args):
     out_dir.mkdir(parents=True, exist_ok=True)
 
     sh("kubectl", "apply", "-f", str(DEPLOY / "namespace.yaml"))
-    apply_configmap("responder", "responder.yaml", ENVOY / "responder.yaml")
+    apply_configmap("responder", "responder.yaml", responder_config(policy))
     apply_configmap("prequal", "prequal.json", ENVOY / "prequal.json")
     apply_configmap(
-        "ingress-envoy", "envoy.yaml", render_ingress_envoy(out_dir, policy)
+        "ingress-envoy", "envoy.yaml", render_ingress_config(out_dir, policy)
     )
-    kubectl("apply", "-f", "-", input=render_manifest("ingress.yaml", args.image_tag))
+    kubectl("apply", "-f", "-", input=render_ingress_manifest(args.image_tag, policy))
     kubectl("rollout", "restart", "deploy/ingress")
     kubectl("rollout", "status", "deploy/ingress", "--timeout=300s", timeout=360)
     # The generator fleet (replicas 0); loadgen.py owns the count. Pods run duration+120
@@ -541,7 +620,7 @@ def run_dynamic(args):
     # the Prometheus offered/error rates are LB-side, so the forward spans the reps.
     with port_forward("svc/ingress", "9901:9901"):
         # Deploy the fleet ONCE (see run()); reps stay independent via drain_backends().
-        reset_backends(args.image_tag)
+        reset_backends(args.image_tag, policy)
         replicas = wait_fleet(int(backend_pool_cores()))
         for i in range(reps):
             dest = out_dir / f"rep{i:02d}" if reps > 1 else out_dir
@@ -579,13 +658,13 @@ def run(args, job):
     out_dir.mkdir(parents=True, exist_ok=True)
 
     sh("kubectl", "apply", "-f", str(DEPLOY / "namespace.yaml"))
-    apply_configmap("responder", "responder.yaml", ENVOY / "responder.yaml")
+    apply_configmap("responder", "responder.yaml", responder_config(policy))
     apply_configmap("prequal", "prequal.json", ENVOY / "prequal.json")
     apply_configmap(
-        "ingress-envoy", "envoy.yaml", render_ingress_envoy(out_dir, policy)
+        "ingress-envoy", "envoy.yaml", render_ingress_config(out_dir, policy)
     )
 
-    kubectl("apply", "-f", "-", input=render_manifest("ingress.yaml", args.image_tag))
+    kubectl("apply", "-f", "-", input=render_ingress_manifest(args.image_tag, policy))
     kubectl("rollout", "restart", "deploy/ingress")  # pick up the new policy ConfigMap
     kubectl("rollout", "status", "deploy/ingress", "--timeout=300s", timeout=360)
 
@@ -596,7 +675,7 @@ def run(args, job):
         # reps stay independent via drain_backends() (stop load + wait the in-flight queues
         # to clear) + the per-rep /reset_counters below. The antagonist/reaper still restart
         # per rep (reseeded identically; the reaper's kills are self-healed by the deploy).
-        reset_backends(args.image_tag)
+        reset_backends(args.image_tag, policy)
         pool = backend_pool_cores()
         replicas = wait_fleet(int(pool))
         for i in range(reps):
