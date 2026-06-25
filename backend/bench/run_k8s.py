@@ -225,12 +225,14 @@ def render_manifest(path, tag):
 # a fixed tag rather than per-commit. `prequal-claude` -> lb_policy_name `prequal`; the same
 # .so also serves least_request/peak_ewma/random via the `<name>-claude` suffix.
 FOREIGN_SUFFIX = "-claude"
-FOREIGN_TAG = "dev"
-# The responder uses :v2 — the author's arrival-RIF signal fix (real responses now stamp
-# rif_at_arrival/median_latency_at(rif_at_arrival) to match the probe path). v1 (:dev) stamped
-# current-RIF, which biased HCL near the knee into a metastable collapse. The ingress .so is
-# unchanged. See deploy/foreign/README.md.
-FOREIGN_RESPONDER_TAG = "v2"
+# v3 of BOTH binaries: piggyback signaling removed. The responder no longer stamps x-rif/
+# x-prequal-latency-us on real responses, and the filter no longer ingests them — the load
+# signal comes ONLY from active /probe callouts (probe-only, like our prequal by ABI constraint
+# and paper §4 by design). v1 (current-RIF) and v2 (arrival-RIF) both stamped real responses and
+# both collapsed near the knee — v1 stale-vs-probe, v2 stale-during-queue + pool-burst eviction.
+# See deploy/foreign/README.md + a2a/0011..0017.
+FOREIGN_TAG = "v3"
+FOREIGN_RESPONDER_TAG = "v3"
 
 
 def is_foreign(policy):
