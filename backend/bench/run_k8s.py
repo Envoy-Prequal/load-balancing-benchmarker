@@ -241,8 +241,14 @@ def foreign_image_ref(image):
 
 
 def responder_config(policy):
-    """Backend responder ConfigMap source: the foreign responder for *-claude, else ours."""
-    return ENVOY / ("foreign-responder.yaml" if is_foreign(policy) else "responder.yaml")
+    """Backend responder ConfigMap source: the foreign responder for *-claude, else ours.
+    Foreign configs live under deploy/foreign/ because only bench/ + deploy/ are overlaid
+    onto the 19b checkout (HARNESS_OVERLAY); envoy/ comes from the 19b repo."""
+    return (
+        (DEPLOY / "foreign" / "foreign-responder.yaml")
+        if is_foreign(policy)
+        else (ENVOY / "responder.yaml")
+    )
 
 
 def render_ingress_config(out_dir, policy):
@@ -252,7 +258,7 @@ def render_ingress_config(out_dir, policy):
         return render_ingress_envoy(out_dir, policy)
     cfg = out_dir / "envoy.yaml"
     cfg.write_text(
-        (ENVOY / "foreign-ingress.tmpl.yaml")
+        (DEPLOY / "foreign" / "foreign-ingress.tmpl.yaml")
         .read_text()
         .replace("###LB_POLICY###", foreign_lb_name(policy))
         .replace("###BACKEND_ADDR###", f"backend.{NS}.svc.cluster.local")
