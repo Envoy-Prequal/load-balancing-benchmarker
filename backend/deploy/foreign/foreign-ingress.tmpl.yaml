@@ -7,6 +7,12 @@
 # Config is paper §4 core. The two guards our prequal lacks are zeroed by DEFAULT so a
 # `prequal-claude` vs `prequal` run is apples-to-apples on the SELECTION RULE:
 #   error_rate_threshold: 0.0  (no §4.1 sinkhole-aversion; our prequal has none)
+# override_host_strict is set to TRUE (the module ships false). With false, set_upstream_override_host
+# silently falls back to the cluster's RANDOM LB whenever Envoy doesn't honor the override, which near
+# the knee dumps real load onto the slow tier and tips a rep into a metastable tail collapse (the foreign
+# module's HTTP-filter ABI has this fallback; our LB-policy choose_host is final and has none). true makes
+# HCL authoritative (chosen host or a visible 503), matching our prequal's behavior — the apples-to-apples
+# algorithm comparison. Set to false to study the as-shipped fallback behavior.
 # idle_probe_interval_ms is kept at the module default 200 (NOT 0): it only fires when NO
 # queries arrive, so under continuous traffic it never triggers and doesn't affect the
 # steady-state comparison — but it keeps the probe pool warm across the benchmark's
@@ -58,7 +64,7 @@ static_resources:
                             "least_request_choice_count": 2,
                             "peak_ewma_decay_ms": 10000,
                             "error_status_floor": 500,
-                            "override_host_strict": false
+                            "override_host_strict": true
                           }
                   - name: envoy.filters.http.router
                     typed_config:
