@@ -7,12 +7,12 @@
 # Config is paper §4 core. The two guards our prequal lacks are zeroed by DEFAULT so a
 # `prequal-claude` vs `prequal` run is apples-to-apples on the SELECTION RULE:
 #   error_rate_threshold: 0.0  (no §4.1 sinkhole-aversion; our prequal has none)
-# override_host_strict stays at the module default (false). We TESTED true to check the
-# silent-RANDOM-fallback hypothesis: at 4000 rps it made things WORSE — all reps collapsed with ~16% 503s.
-# So HCL itself picks overloaded hosts near the knee, and the strict=false fallback was masking it by
-# spreading load. Fallback is not the culprit.
-# max_probes is raised to 32 (full coverage of the n=21 fleet) to test whether the m=16<n probe-pool
-# sampling bias is what makes HCL pick overloaded hosts. (b_reuse clamps to 1 for m>=n — fine, single-use.)
+# Config is the module's paper §4 defaults (max_probes 16, q_rif 0.84, override_host_strict false).
+# DO NOT tune these to fix latency — the metastable collapse near the knee with the v1 responder was a
+# RESPONDER signal bug (real responses stamped current-RIF while probes stamped arrival-RIF, biasing HCL),
+# fixed in libprequal_responder:v2 (run_k8s FOREIGN_RESPONDER_TAG). Investigation trail: override_host_strict
+# true made it WORSE (all reps collapse, ~16% 503s → HCL itself picks overloaded hosts, fallback was masking).
+# max_probes 32 was also tried as a control; the real fix is the v2 responder signal, not these knobs.
 # idle_probe_interval_ms is kept at the module default 200 (NOT 0): it only fires when NO
 # queries arrive, so under continuous traffic it never triggers and doesn't affect the
 # steady-state comparison — but it keeps the probe pool warm across the benchmark's
@@ -54,7 +54,7 @@ static_resources:
                             "probe_timeout_ms": 50,
                             "probe_rate_per_query": 3.0,
                             "idle_probe_interval_ms": 200,
-                            "max_probes": 32,
+                            "max_probes": 16,
                             "q_rif": 0.84,
                             "max_probe_age_ms": 1000,
                             "remove_rate": 1.0,

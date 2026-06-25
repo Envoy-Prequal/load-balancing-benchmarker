@@ -226,6 +226,11 @@ def render_manifest(path, tag):
 # .so also serves least_request/peak_ewma/random via the `<name>-claude` suffix.
 FOREIGN_SUFFIX = "-claude"
 FOREIGN_TAG = "dev"
+# The responder uses :v2 — the author's arrival-RIF signal fix (real responses now stamp
+# rif_at_arrival/median_latency_at(rif_at_arrival) to match the probe path). v1 (:dev) stamped
+# current-RIF, which biased HCL near the knee into a metastable collapse. The ingress .so is
+# unchanged. See deploy/foreign/README.md.
+FOREIGN_RESPONDER_TAG = "v2"
 
 
 def is_foreign(policy):
@@ -236,8 +241,8 @@ def foreign_lb_name(policy):
     return policy[: -len(FOREIGN_SUFFIX)]
 
 
-def foreign_image_ref(image):
-    return f"{REGISTRY}/{image}:{FOREIGN_TAG}"
+def foreign_image_ref(image, tag=FOREIGN_TAG):
+    return f"{REGISTRY}/{image}:{tag}"
 
 
 def responder_config(policy):
@@ -288,7 +293,7 @@ def render_backend(image_tag, policy):
             f'          command: ["envoy", "-c", "/etc/envoy/responder.yaml"]'
         )
         foreign = (
-            f'- name: responder\n          image: {foreign_image_ref("prequal-claude-responder")}\n'
+            f'- name: responder\n          image: {foreign_image_ref("prequal-claude-responder", FOREIGN_RESPONDER_TAG)}\n'
             f'          imagePullPolicy: IfNotPresent\n'
             f'          command: ["envoy", "-c", "/etc/envoy/responder.yaml"]\n'
             f'          env:\n'
