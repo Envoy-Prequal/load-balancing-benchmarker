@@ -54,7 +54,7 @@ static_resources:
                             "probe_timeout_ms": 50,
                             "probe_rate_per_query": 3.0,
                             "idle_probe_interval_ms": 200,
-                            "max_probes": 32,
+                            "max_probes": 16,
                             "q_rif": 0.84,
                             "max_probe_age_ms": 1000,
                             "remove_rate": 1.0,
@@ -86,7 +86,6 @@ static_resources:
       connect_timeout: 1s
       type: STRICT_DNS
       dns_lookup_family: V4_ONLY
-      lb_policy: RANDOM
       load_assignment:
         cluster_name: backend_probe
         endpoints:
@@ -94,6 +93,24 @@ static_resources:
               - endpoint:
                   address:
                     socket_address: { address: ###BACKEND_ADDR###, port_value: 3000 }
+      # v4: without-replacement probe routing. The v4 filter samples d distinct hosts w/o
+      # replacement from its registry and stamps x-prequal-target; the override_host LB policy
+      # routes the /probe callout to that exact host (random fallback if header absent/stale).
+      # Recovers the paper §4 sampling discipline that plain RANDOM (with-replacement) lacked.
+      load_balancing_policy:
+        policies:
+          - typed_extension_config:
+              name: envoy.load_balancing_policies.override_host
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.override_host.v3.OverrideHost
+                override_host_sources:
+                  - header: x-prequal-target
+                fallback_policy:
+                  policies:
+                    - typed_extension_config:
+                        name: envoy.load_balancing_policies.random
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.random.v3.Random
 admin:
   address:
     socket_address: { address: 0.0.0.0, port_value: 9901 }

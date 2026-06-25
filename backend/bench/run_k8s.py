@@ -231,8 +231,8 @@ FOREIGN_SUFFIX = "-claude"
 # and paper §4 by design). v1 (current-RIF) and v2 (arrival-RIF) both stamped real responses and
 # both collapsed near the knee — v1 stale-vs-probe, v2 stale-during-queue + pool-burst eviction.
 # See deploy/foreign/README.md + a2a/0011..0017.
-FOREIGN_TAG = "v3"
-FOREIGN_RESPONDER_TAG = "v3"
+FOREIGN_TAG = "v4"  # ingress filter: v4 = v3 (probe-only) + without-replacement probe routing
+FOREIGN_RESPONDER_TAG = "v3"  # responder unchanged from v3 (v4 responder .so is byte-identical)
 
 
 def is_foreign(policy):
