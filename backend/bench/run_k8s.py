@@ -349,9 +349,19 @@ def drain_backends(timeout=180):
     deadline = time.monotonic() + timeout
     low = 0
     while time.monotonic() < deadline:
+        # Our responder publishes responder_rif; the foreign (*-claude) responder does NOT —
+        # it exposes its serving-listener in-flight as downstream_rq_active{prefix="backend"}
+        # (the requests it's still forwarding to the app, incl. ones that timed out client-side
+        # but keep computing). Gate on whichever exists so the drain is correct for either
+        # policy; without this the foreign path read no signal and "drained" instantly, letting
+        # one rep's backlog bleed into the next and tip the fleet into a metastable collapse.
         rif = prom_query("sum(envoy_dynamicmodulescustom_prequal_responder_rif)")
+        fwd = prom_query(
+            'sum(envoy_http_downstream_rq_active{envoy_http_conn_manager_prefix="backend"})'
+        )
         # two consecutive near-zero reads => backlog truly cleared, not a transient dip
-        low = low + 1 if (rif is None or rif <= 1.0) else 0
+        drained = (rif is None or rif <= 1.0) and (fwd is None or fwd <= 1.0)
+        low = low + 1 if drained else 0
         if low >= 2:
             return
         time.sleep(3)
