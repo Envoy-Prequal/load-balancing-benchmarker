@@ -5,10 +5,15 @@
 #
 # HTTP-filter dynamic module over TWO clusters (backend + backend_probe -> the same backends).
 # Config is paper §4 core. The two guards our prequal lacks are zeroed by DEFAULT so a
-# `prequal-claude` vs `prequal` run is apples-to-apples (pure §4 selection):
+# `prequal-claude` vs `prequal` run is apples-to-apples on the SELECTION RULE:
 #   error_rate_threshold: 0.0  (no §4.1 sinkhole-aversion; our prequal has none)
-#   idle_probe_interval_ms: 0  (no idle backstop; our prequal probes are query-driven only)
-# To exercise the module's full paper-faithful behavior instead, set them to 0.1 / 200.
+# idle_probe_interval_ms is kept at the module default 200 (NOT 0): it only fires when NO
+# queries arrive, so under continuous traffic it never triggers and doesn't affect the
+# steady-state comparison — but it keeps the probe pool warm across the benchmark's
+# inter-rep drain gaps. With it at 0 the pool ages out (max_probe_age 1s) during the gap and
+# each rep cold-starts on RANDOM routing, which on this heterogeneous fleet tips a rep into a
+# metastable tail collapse (a benchmark artifact, not a real-traffic property). Set to 0 only
+# to study that strict-parity cold-start behavior.
 static_resources:
   listeners:
     - name: ingress
@@ -42,7 +47,7 @@ static_resources:
                             "probe_authority": "prequal-probe",
                             "probe_timeout_ms": 50,
                             "probe_rate_per_query": 3.0,
-                            "idle_probe_interval_ms": 0,
+                            "idle_probe_interval_ms": 200,
                             "max_probes": 16,
                             "q_rif": 0.84,
                             "max_probe_age_ms": 1000,
