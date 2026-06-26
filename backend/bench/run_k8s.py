@@ -693,19 +693,18 @@ def run(args, job):
 
     replicas = 0
     with port_forward("svc/ingress", "9901:9901"):
-        # Deploy the backend fleet ONCE, not per rep: a full scale-to-0 + delete + rollout
-        # each rep cost ~2-3 min and dominated multi-rep wall-clock. The fleet persists;
-        # reps stay independent via drain_backends() (stop load + wait the in-flight queues
-        # to clear) + the per-rep /reset_counters below. The antagonist/reaper still restart
-        # per rep (reseeded identically; the reaper's kills are self-healed by the deploy).
-        reset_backends(args.image_tag, policy)
-        pool = backend_pool_cores()
-        replicas = wait_fleet(int(pool))
+        # PER-REP REDEPLOY (knee-sweep variant; branch exp/prequal-claude-perrep). Each rep gets
+        # a FRESH backend fleet — empty queues, zero cross-rep backlog — while the ingress/LB stays
+        # up and hot. Near/above the knee the deploy-once+drain path accumulates backlog across reps
+        # and reps=1 cold-starts the pool into the load; both spuriously collapse to the route
+        # timeout. This reproduces the parent campaign's reliable method (per-rep redeploy + warm LB)
+        # and is the only way to measure max-sustained load honestly. Slower (~3 min/rep) but correct.
         for i in range(reps):
             dest = out_dir / f"rep{i:02d}" if reps > 1 else out_dir
             dest.mkdir(parents=True, exist_ok=True)
-            if i > 0:
-                drain_backends()  # clear the previous rep's backlog so reps don't overlap
+            reset_backends(args.image_tag, policy)  # fresh fleet each rep; LB persists, stays warm
+            pool = backend_pool_cores()
+            replicas = wait_fleet(int(pool))
             with (
                 antagonist(args.antagonist_seed, args.duration + 120, dest),
                 reaper(args.pod_chaos_seed, args.duration + 120, dest),
