@@ -55,7 +55,7 @@ static_resources:
                             "probe_rate_per_query": 3.0,
                             "idle_probe_interval_ms": 200,
                             "max_probes": 16,
-                            "q_rif": 0.84,
+                            "q_rif": 0.6,
                             "max_probe_age_ms": 1000,
                             "remove_rate": 1.0,
                             "reuse_delta": 1.0,
