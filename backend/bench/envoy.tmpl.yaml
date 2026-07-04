@@ -38,6 +38,25 @@ static_resources:
           - max_connections: 16384
             max_pending_requests: 16384
             max_requests: 16384
+      # Cluster hygiene (exp/cluster-hygiene): the peak_ewma contrib proto states the
+      # policy "does not handle host health or error responses — these should be managed
+      # by Envoy's health checking and outlier detection systems". Applied to ALL policies
+      # uniformly (our prequal also selects from the healthy set) so the A/B vs bare main
+      # isolates hygiene, not policy. Without this a chaos-killed pod keeps its frozen
+      # EWMA + ~0 active requests and looks like the cheapest host for the ~5s STRICT_DNS
+      # refresh window (fast local 503s count as 5xx here and eject it in ~10ms instead).
+      outlier_detection:
+        consecutive_5xx: 5
+        interval: 2s
+        base_ejection_time: 10s
+        max_ejection_percent: 50
+      health_checks:
+        - timeout: 1s
+          interval: 2s            # matches the k8s readinessProbe cadence on the same path
+          unhealthy_threshold: 2
+          healthy_threshold: 1
+          http_health_check:
+            path: /healthz        # responder :3000 -> app :3001, cheap 200 (no work)
       load_balancing_policy:
         policies:
 ###LOAD_BALANCING_POLICY###
