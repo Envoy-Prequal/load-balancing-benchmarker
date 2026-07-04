@@ -512,11 +512,12 @@ def antagonist(seed, duration, out_dir):
 
 
 @contextmanager
-def reaper(seed, duration, out_dir):
+def reaper(seed, duration, out_dir, selector="app=prequal-backend"):
     """Drive seeded pod-churn (random backend pod-kills via Chaos Mesh PodChaos)
     for the span of a rep; no-op without a seed. Same lifecycle contract as
     antagonist(): started after the fleet is up, SIGTERM runs its own cleanup,
-    and the label delete here is a non-blocking backstop."""
+    and the label delete here is a non-blocking backstop. `selector` picks the
+    victim pool (mesh fleets pass app=prequal-mesh)."""
     if seed is None:
         yield
         return
@@ -529,6 +530,8 @@ def reaper(seed, duration, out_dir):
                 str(seed),
                 "--duration",
                 str(duration),
+                "--selector",
+                selector,
             ],
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -812,10 +815,13 @@ def run_sidecar(args, out_dir):
         # so its pod capture never sees a rollout.
         reset_fleet("prequal-mesh", "mesh.yaml", deps, args.image_tag)
         pool = backend_pool_cores("prequal-mesh")
-        # The rep runs len(CAPS) Nighthawk Jobs back to back, so the antagonist must span
-        # them all (each window is ~duration + Job startup/drain).
+        # The rep runs len(CAPS) Nighthawk Jobs back to back, so the antagonist and
+        # reaper must span them all (each window is ~duration + Job startup/drain).
         span = args.duration * len(CAPS) + 120
-        with antagonist(args.antagonist_seed, span, rep_dir):
+        with (
+            antagonist(args.antagonist_seed, span, rep_dir),
+            reaper(args.pod_chaos_seed, span, rep_dir, selector="app=prequal-mesh"),
+        ):
             # Each pod's merged Envoy serves both roles on one :9901; port-forward one pod
             # (re-resolved per rep — the fleet is fresh) for best-effort stats. The result
             # itself comes from the Nighthawk logs, so a single pod's admin is enough.

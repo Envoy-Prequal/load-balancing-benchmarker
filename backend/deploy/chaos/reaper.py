@@ -18,7 +18,7 @@ import sys
 import time
 
 NS = "prequal"
-SELECTOR = "app=prequal-backend"
+DEFAULT_SELECTOR = "app=prequal-backend"
 FIRST_KILL_DELAY = 15.0  # let the antagonist capture a stable fleet first
 DEVNULL = subprocess.DEVNULL
 
@@ -27,13 +27,13 @@ def kc(args, **kw):
     return subprocess.run(["kubectl", "-n", NS, *args], text=True, check=False, **kw)
 
 
-def pods():
+def pods(selector):
     r = kc(
         [
             "get",
             "pods",
             "-l",
-            SELECTOR,
+            selector,
             "--field-selector=status.phase=Running",
             "-o",
             "jsonpath={.items[*].metadata.name}",
@@ -75,6 +75,11 @@ def main():
     ap.add_argument(
         "--mean-interval", type=float, default=45.0, help="mean seconds between kills"
     )
+    ap.add_argument(
+        "--selector",
+        default=DEFAULT_SELECTOR,
+        help="pod label selector to kill from (mesh fleets use app=prequal-mesh)",
+    )
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # SIGTERM -> finally
     rng = random.Random(a.seed)
@@ -91,7 +96,7 @@ def main():
             dt = start + t - time.monotonic()
             if dt > 0:
                 time.sleep(dt)
-            names = pods()
+            names = pods(a.selector)
             if names:
                 victim = names[rng.randrange(len(names))]
                 kc(["apply", "-f", "-"], input=manifest(i, victim), stdout=DEVNULL)
