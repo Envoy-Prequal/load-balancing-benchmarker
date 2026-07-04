@@ -381,10 +381,19 @@ def wait_fleet(expected, timeout=240):
         time.sleep(2)
 
 
-def render_nighthawk(rps, duration, target="http://ingress:10000/work", header=None):
+def render_nighthawk(
+    rps,
+    duration,
+    target="http://ingress:10000/work",
+    header=None,
+    protocol_args="--protocol http2",
+):
     """Nighthawk's --rps is per worker: the requested aggregate is split evenly. `target`
     and `header` select the topology: reverse-proxy hits the ingress with no header;
-    sidecar hits the mesh ClusterIP with a --request-header x-proc-type:<cap>."""
+    sidecar hits the mesh ClusterIP with a --request-header x-proc-type:<cap> and h1 +
+    max-requests-per-connection (see nighthawk-job.tmpl.yaml) so kube-proxy's
+    per-connection L4 balancing spreads entry over all mesh pods instead of pinning a
+    handful of long-lived h2 connections."""
     header_arg = f"--request-header {header} " if header else ""
     return (
         (DEPLOY / "nighthawk-job.tmpl.yaml")
@@ -394,6 +403,7 @@ def render_nighthawk(rps, duration, target="http://ingress:10000/work", header=N
         .replace("###CONCURRENCY###", str(NIGHTHAWK_CONCURRENCY))
         .replace("###HEADER###", header_arg)
         .replace("###TARGET###", target)
+        .replace("###PROTOCOL_ARGS###", protocol_args)
     )
 
 
@@ -835,6 +845,7 @@ def run_sidecar(args, out_dir):
                     job = render_nighthawk(
                         args.rps, args.duration,
                         target="http://mesh:10000/work", header=f"x-proc-type:{cap}",
+                        protocol_args="--protocol http1 --max-requests-per-connection 100",
                     )
                     cpu = drive_rep(dest, pool, args.duration, job)
                     warn = "  WARN <70%" if cpu is not None and cpu < 70 else ""

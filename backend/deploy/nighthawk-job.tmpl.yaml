@@ -6,6 +6,11 @@
 # responses. render_nighthawk fills the target/header tokens per topology: reverse-proxy ->
 # http://ingress:10000/work (no header); sidecar -> http://mesh:10000/work with a
 # --request-header x-proc-type:<cap> so the caller routes to that capability subset.
+# PROTOCOL_ARGS also differs per topology: reverse-proxy keeps h2 (single ingress, entry
+# distribution is moot); sidecar uses h1 + max-requests-per-connection so the kube-proxy
+# L4 hop spreads entry over ALL mesh pods per ~100 requests instead of pinning ~4 h2
+# connections to 4 pods for the whole rep (which would saturate those callers' 500m
+# Envoys and exercise only 4 of the per-caller LB instances).
 apiVersion: batch/v1
 kind: Job
 metadata: { name: nighthawk, namespace: prequal }
@@ -21,7 +26,7 @@ spec:
           image: envoyproxy/nighthawk-dev:latest
           imagePullPolicy: IfNotPresent  # :latest would re-pull every rep and hit registry rate limits
           command: ["sh", "-c"]
-          args: ["exec nighthawk_client --open-loop --protocol http2 --max-active-requests 8192 --max-pending-requests 1000 --failure-predicate benchmark.http_4xx:1000000 --failure-predicate benchmark.http_5xx:1000000 --failure-predicate benchmark.pool_connection_failure:1000000 --failure-predicate requestsource.upstream_rq_5xx:1000000 --rps ###RPS### --duration ###DURATION### --concurrency ###CONCURRENCY### --output-format json ###HEADER######TARGET### 2>/dev/null"]
+          args: ["exec nighthawk_client --open-loop ###PROTOCOL_ARGS### --max-active-requests 8192 --max-pending-requests 1000 --failure-predicate benchmark.http_4xx:1000000 --failure-predicate benchmark.http_5xx:1000000 --failure-predicate benchmark.pool_connection_failure:1000000 --failure-predicate requestsource.upstream_rq_5xx:1000000 --rps ###RPS### --duration ###DURATION### --concurrency ###CONCURRENCY### --output-format json ###HEADER######TARGET### 2>/dev/null"]
           resources:
             requests: { cpu: "4", memory: 8Gi }
             limits: { cpu: "4", memory: 8Gi }
