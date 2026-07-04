@@ -41,7 +41,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: mesh-fast-a, namespace: prequal }
 spec:
-  replicas: 7
+  replicas: 6
   selector: { matchLabels: { app: prequal-mesh, tier: fast, cap: a } }
   template:
     metadata: { labels: { app: prequal-mesh, tier: fast, cap: a } }
@@ -88,7 +88,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: mesh-fast-b, namespace: prequal }
 spec:
-  replicas: 7
+  replicas: 5
   selector: { matchLabels: { app: prequal-mesh, tier: fast, cap: b } }
   template:
     metadata: { labels: { app: prequal-mesh, tier: fast, cap: b } }
@@ -135,7 +135,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: mesh-medium-a, namespace: prequal }
 spec:
-  replicas: 4
+  replicas: 3
   selector: { matchLabels: { app: prequal-mesh, tier: medium, cap: a } }
   template:
     metadata: { labels: { app: prequal-mesh, tier: medium, cap: a } }
@@ -182,7 +182,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: mesh-medium-b, namespace: prequal }
 spec:
-  replicas: 4
+  replicas: 3
   selector: { matchLabels: { app: prequal-mesh, tier: medium, cap: b } }
   template:
     metadata: { labels: { app: prequal-mesh, tier: medium, cap: b } }
@@ -229,7 +229,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: mesh-slow-a, namespace: prequal }
 spec:
-  replicas: 3
+  replicas: 2
   selector: { matchLabels: { app: prequal-mesh, tier: slow, cap: a } }
   template:
     metadata: { labels: { app: prequal-mesh, tier: slow, cap: a } }

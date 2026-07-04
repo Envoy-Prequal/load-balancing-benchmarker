@@ -318,6 +318,24 @@ def reset_fleet(app, manifest, deps, image_tag):
         kubectl("rollout", "status", f"deploy/{dep}", "--timeout=600s", timeout=660)
 
 
+def teardown_other_topology(topology):
+    """The two topologies share the backend nodes and both size to the full core
+    pool, so a leftover fleet from the other topology makes this one unschedulable
+    (every pod Pending until rollout-status times out). Scale the other fleet to 0
+    before deploying; tolerant of the deployments not existing."""
+    if topology == "sidecar":
+        other = ["ingress", "backend-fast", "backend-medium", "backend-slow"]
+        label = "prequal-backend"
+    else:
+        other = [f"mesh-{t}-{c}" for t in ("fast", "medium", "slow") for c in CAPS]
+        label = "prequal-mesh"
+    kubectl("scale", "deploy", *other, "--replicas=0", check=False)
+    kubectl(
+        "wait", "--for=delete", "pod", "-l", f"app={label}",
+        "--timeout=180s", check=False, timeout=240,
+    )
+
+
 def reset_backends(image_tag):
     """Fresh reverse-proxy backend fleet (three work tiers)."""
     reset_fleet(
@@ -772,6 +790,7 @@ def topology_suffix(args):
 def run_reverse_proxy(args, out_dir):
     """Standalone ingress Envoy reverse-proxying the backend fleet (default topology)."""
     policy, reps = args.policy, args.reps
+    teardown_other_topology("reverse-proxy")
     apply_configmap("responder", "responder.yaml", ENVOY / "responder.yaml")
     apply_configmap(
         "ingress-envoy", "envoy.yaml", render_ingress_envoy(out_dir, policy)
@@ -815,6 +834,7 @@ def run_sidecar(args, out_dir):
     L4-round-robins across the mesh pods' :10000."""
     policy, reps = args.policy, args.reps
     deps = [f"mesh-{tier}-{cap}" for tier in ("fast", "medium", "slow") for cap in CAPS]
+    teardown_other_topology("sidecar")
     apply_configmap("mesh-envoy", "mesh.yaml", render_mesh_envoy(out_dir, policy))
 
     pool = 0
