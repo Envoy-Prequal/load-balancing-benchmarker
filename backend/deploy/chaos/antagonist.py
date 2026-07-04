@@ -24,10 +24,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NS = "prequal"
 SELECTOR = "app=prequal-backend"
-MEAN_ON = 30.0  # mean busy dwell (s)
-MEAN_OFF = 90.0  # mean idle dwell (s)  -> duty = ON/(ON+OFF) = 25%
+# exp/antagonist-fast: churn FASTER than the peak_ewma EWMA time constant (tau=10s
+# contrib default) instead of 3x slower. At ON 30s the balancer fully re-learns within
+# each episode (our conditions matrix: "antagonist slows both equally"); at ON 4s the
+# latency estimate structurally lags the environment. Same ~29% duty as the slow
+# profile; LOAD 70 cuts the contended pod's service capacity to ~30% (stress-ng shares
+# the container's 1-core limit). 4s (not 2s) keeps the toggle event rate (~1.5/s for
+# 21 pods) within what the sequential kubectl-per-event driver loop can hold.
+MEAN_ON = 4.0  # mean busy dwell (s)
+MEAN_OFF = 10.0  # mean idle dwell (s)  -> duty = ON/(ON+OFF) ~= 29%
 WORKERS = 1  # stress-ng cpu workers per active pod
-LOAD = 40  # % of one CPU each worker consumes while ON
+LOAD = 70  # % of one CPU each worker consumes while ON
 DUTY = MEAN_ON / (MEAN_ON + MEAN_OFF)
 DEVNULL = subprocess.DEVNULL
 METRICS_PORT = 9097
