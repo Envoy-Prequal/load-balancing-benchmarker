@@ -258,6 +258,23 @@ def render_mesh_envoy(out_dir, policy):
           - max_connections: 16384
             max_pending_requests: 16384
             max_requests: 16384
+      # Cluster hygiene (exp/mesh-hygiene): same OD + active-HC block as the
+      # reverse-proxy exp/cluster-hygiene branch, per PEER cluster on EVERY caller.
+      # Note the mesh cost asymmetry vs the central ingress: OD sacrifices ~5
+      # consecutive 5xx per CALLER per dead pod, and each caller health-checks
+      # every peer of both cap clusters (~N^2/2s fleet-wide /healthz churn).
+      outlier_detection:
+        consecutive_5xx: 5
+        interval: 2s
+        base_ejection_time: 10s
+        max_ejection_percent: 50
+      health_checks:
+        - timeout: 1s
+          interval: 2s
+          unhealthy_threshold: 2
+          healthy_threshold: 1
+          http_health_check:
+            path: /healthz
       load_balancing_policy:
         policies:
 {policy_block}
