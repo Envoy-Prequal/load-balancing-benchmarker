@@ -1,0 +1,10 @@
+# Set User to the SSH account on the client node and HostName to its address.
+# Use the same account for the checkout path and SSH User in deploy.yaml.
+# Container-side ssh config: the bench host is reached directly over Tailscale with
+# the server's dedicated key (bench_ed25519, mounted at /root/.ssh-keys).
+Host daisy
+  HostName 100.92.3.67
+  User benchuser
+  IdentityFile /root/.ssh-keys/bench_ed25519
+  IdentitiesOnly yes
+  StrictHostKeyChecking accept-new

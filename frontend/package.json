@@ -1,0 +1,14 @@
+{
+  "name": "bench-runner",
+  "version": "1.0.0",
+  "description": "Benchmark runner server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "archiver": "^6.0.2",
+    "express": "^4.19.2",
+    "http-proxy-middleware": "^4.1.0"
+  }
+}
