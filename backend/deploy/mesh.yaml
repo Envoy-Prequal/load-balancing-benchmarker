@@ -52,6 +52,13 @@ spec:
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
           labelSelector: { matchLabels: { app: prequal-mesh, tier: fast, cap: a } }
+        # aggregate spread: per-deployment maxSkew alone can pack 8 pods (12 cores) on an
+        # 11-core node while another has slack -> mesh-slow-b Pending forever (runs 91/93).
+        # 21 pods x 1.5 cores only fit as exactly 7/7/7.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh } }
       volumes:
         - { name: envoy, configMap: { name: mesh-envoy } }
         - { name: prequal, configMap: { name: prequal } }
@@ -99,6 +106,13 @@ spec:
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
           labelSelector: { matchLabels: { app: prequal-mesh, tier: fast, cap: b } }
+        # aggregate spread: per-deployment maxSkew alone can pack 8 pods (12 cores) on an
+        # 11-core node while another has slack -> mesh-slow-b Pending forever (runs 91/93).
+        # 21 pods x 1.5 cores only fit as exactly 7/7/7.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh } }
       volumes:
         - { name: envoy, configMap: { name: mesh-envoy } }
         - { name: prequal, configMap: { name: prequal } }
@@ -146,6 +160,13 @@ spec:
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
           labelSelector: { matchLabels: { app: prequal-mesh, tier: medium, cap: a } }
+        # aggregate spread: per-deployment maxSkew alone can pack 8 pods (12 cores) on an
+        # 11-core node while another has slack -> mesh-slow-b Pending forever (runs 91/93).
+        # 21 pods x 1.5 cores only fit as exactly 7/7/7.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh } }
       volumes:
         - { name: envoy, configMap: { name: mesh-envoy } }
         - { name: prequal, configMap: { name: prequal } }
@@ -193,6 +214,13 @@ spec:
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
           labelSelector: { matchLabels: { app: prequal-mesh, tier: medium, cap: b } }
+        # aggregate spread: per-deployment maxSkew alone can pack 8 pods (12 cores) on an
+        # 11-core node while another has slack -> mesh-slow-b Pending forever (runs 91/93).
+        # 21 pods x 1.5 cores only fit as exactly 7/7/7.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh } }
       volumes:
         - { name: envoy, configMap: { name: mesh-envoy } }
         - { name: prequal, configMap: { name: prequal } }
@@ -240,6 +268,13 @@ spec:
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
           labelSelector: { matchLabels: { app: prequal-mesh, tier: slow, cap: a } }
+        # aggregate spread: per-deployment maxSkew alone can pack 8 pods (12 cores) on an
+        # 11-core node while another has slack -> mesh-slow-b Pending forever (runs 91/93).
+        # 21 pods x 1.5 cores only fit as exactly 7/7/7.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh } }
       volumes:
         - { name: envoy, configMap: { name: mesh-envoy } }
         - { name: prequal, configMap: { name: prequal } }
@@ -287,6 +322,13 @@ spec:
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
           labelSelector: { matchLabels: { app: prequal-mesh, tier: slow, cap: b } }
+        # aggregate spread: per-deployment maxSkew alone can pack 8 pods (12 cores) on an
+        # 11-core node while another has slack -> mesh-slow-b Pending forever (runs 91/93).
+        # 21 pods x 1.5 cores only fit as exactly 7/7/7.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: prequal-mesh } }
       volumes:
         - { name: envoy, configMap: { name: mesh-envoy } }
         - { name: prequal, configMap: { name: prequal } }
