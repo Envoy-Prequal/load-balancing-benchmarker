@@ -264,9 +264,14 @@ spec:
     spec:
       nodeSelector: { prequal/role: backend }
       topologySpreadConstraints:
+        # SOFT for the 2-replica slow tiers: hard per-deployment + hard aggregate can
+        # deadlock (both slow replicas gravitate to the aggregate-min node, which the
+        # per-deployment rule then forbids while the other nodes are cpu-full at 7x1.5
+        # -> the 21st pod Pending forever; killed runs 111/112). The scheduler still
+        # prefers splitting the pair; the aggregate 7/7/7 constraint stays hard.
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: DoNotSchedule
+          whenUnsatisfiable: ScheduleAnyway
           labelSelector: { matchLabels: { app: prequal-mesh, tier: slow, cap: a } }
         # aggregate spread: per-deployment maxSkew alone can pack 8 pods (12 cores) on an
         # 11-core node while another has slack -> mesh-slow-b Pending forever (runs 91/93).
@@ -318,9 +323,14 @@ spec:
     spec:
       nodeSelector: { prequal/role: backend }
       topologySpreadConstraints:
+        # SOFT for the 2-replica slow tiers: hard per-deployment + hard aggregate can
+        # deadlock (both slow replicas gravitate to the aggregate-min node, which the
+        # per-deployment rule then forbids while the other nodes are cpu-full at 7x1.5
+        # -> the 21st pod Pending forever; killed runs 111/112). The scheduler still
+        # prefers splitting the pair; the aggregate 7/7/7 constraint stays hard.
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: DoNotSchedule
+          whenUnsatisfiable: ScheduleAnyway
           labelSelector: { matchLabels: { app: prequal-mesh, tier: slow, cap: b } }
         # aggregate spread: per-deployment maxSkew alone can pack 8 pods (12 cores) on an
         # 11-core node while another has slack -> mesh-slow-b Pending forever (runs 91/93).
