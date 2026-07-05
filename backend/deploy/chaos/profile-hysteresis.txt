@@ -1,0 +1,6 @@
+# t_sec  target_rps   -- ramp past the ~3650 tip and back to probe onset vs recovery
+0        2000
+180      4200
+360      4200
+540      2000
+720      2000

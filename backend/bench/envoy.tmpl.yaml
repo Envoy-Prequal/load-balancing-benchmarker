@@ -1,0 +1,73 @@
+static_resources:
+  listeners:
+    - name: listener_0
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 10000
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress_http
+                route_config:
+                  name: local_route
+                  virtual_hosts:
+                    - name: backend
+                      domains:
+                        - "*"
+                      routes:
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: backend
+                http_filters:
+###HTTP_FILTER###
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+    - name: backend
+      connect_timeout: 1s
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      circuit_breakers:
+        thresholds:
+          - max_connections: 16384
+            max_pending_requests: 16384
+            max_requests: 16384
+      load_balancing_policy:
+        policies:
+###LOAD_BALANCING_POLICY###
+      load_assignment:
+        cluster_name: backend
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: service
+                      port_value: 3000
+
+admin:
+  access_log_path: /tmp/envoy_admin_access.log
+  address:
+    socket_address:
+      address: 0.0.0.0
+      port_value: 9901
+
+# High-precision histogram buckets for the ingress request-timing histogram
+# (http.ingress_http.downstream_rq_time). Replaces Envoy's coarse default buckets
+# (…100,250,500,1000,2500…) so Prometheus histogram_quantile interpolates within
+# fine boundaries — dense in the 10–600 ms band where p50–p999 live, so the live
+# Grafana p99/p999 are accurate to ~±10–25 ms instead of ±hundreds. Boundaries are
+# upper bounds in ms; Envoy adds the implicit +Inf.
+stats_config:
+  histogram_bucket_settings:
+    - match: { exact: "http.ingress_http.downstream_rq_time" }
+      buckets: [1, 2, 3, 5, 7, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90,
+                100, 125, 150, 175, 200, 225, 250, 275, 300, 350, 400, 450, 500, 550, 600,
+                700, 800, 1000, 1250, 1500, 2000, 2500, 3000, 4000, 5000,
+                7500, 10000, 15000, 30000, 60000]
