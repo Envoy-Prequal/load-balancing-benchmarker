@@ -78,6 +78,9 @@ spec:
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "20" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
+            - { name: FANOUT_DEGREE, value: "10" }
+            - { name: FANOUT_TARGET, value: "http://127.0.0.1:10000/work?leaf=1" }
+            - { name: FANOUT_PROC_TYPE, value: "a" }
         - name: envoy
           image: prequal-mesh:dev
           imagePullPolicy: IfNotPresent
@@ -132,6 +135,9 @@ spec:
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "20" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
+            - { name: FANOUT_DEGREE, value: "10" }
+            - { name: FANOUT_TARGET, value: "http://127.0.0.1:10000/work?leaf=1" }
+            - { name: FANOUT_PROC_TYPE, value: "b" }
         - name: envoy
           image: prequal-mesh:dev
           imagePullPolicy: IfNotPresent
@@ -186,6 +192,9 @@ spec:
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "30" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
+            - { name: FANOUT_DEGREE, value: "10" }
+            - { name: FANOUT_TARGET, value: "http://127.0.0.1:10000/work?leaf=1" }
+            - { name: FANOUT_PROC_TYPE, value: "a" }
         - name: envoy
           image: prequal-mesh:dev
           imagePullPolicy: IfNotPresent
@@ -240,6 +249,9 @@ spec:
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "30" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
+            - { name: FANOUT_DEGREE, value: "10" }
+            - { name: FANOUT_TARGET, value: "http://127.0.0.1:10000/work?leaf=1" }
+            - { name: FANOUT_PROC_TYPE, value: "b" }
         - name: envoy
           image: prequal-mesh:dev
           imagePullPolicy: IfNotPresent
@@ -299,6 +311,9 @@ spec:
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
+            - { name: FANOUT_DEGREE, value: "10" }
+            - { name: FANOUT_TARGET, value: "http://127.0.0.1:10000/work?leaf=1" }
+            - { name: FANOUT_PROC_TYPE, value: "a" }
         - name: envoy
           image: prequal-mesh:dev
           imagePullPolicy: IfNotPresent
@@ -358,6 +373,9 @@ spec:
             - { name: RANDOM_ARRAY_ACCESSES_SD, value: "40" }
             - { name: IO_OPERATIONS, value: "0" }
             - { name: IO_OPERATIONS_SD, value: "0" }
+            - { name: FANOUT_DEGREE, value: "10" }
+            - { name: FANOUT_TARGET, value: "http://127.0.0.1:10000/work?leaf=1" }
+            - { name: FANOUT_PROC_TYPE, value: "b" }
         - name: envoy
           image: prequal-mesh:dev
           imagePullPolicy: IfNotPresent
