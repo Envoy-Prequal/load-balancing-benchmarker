@@ -24,10 +24,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NS = "prequal"
 SELECTOR = "app in (prequal-backend,prequal-mesh)"
-MEAN_ON = 30.0  # mean busy dwell (s)
-MEAN_OFF = 90.0  # mean idle dwell (s)  -> duty = ON/(ON+OFF) = 25%
+# exp/mesh-antagonist-fast: same fast profile as exp/antagonist-fast (churn inside
+# the peak_ewma tau=10s EWMA window; ~29% duty; contended pod at ~30% capacity), on
+# the MESH topology. Central-balancer fast churn was a NULL (pk 33ms ~= pq 37ms
+# @3400): a global rq_active covers for the stale RTT estimate. Per-caller rq_active
+# is 0-or-1 noise, leaving only the lagging EWMA to steer -- the sim's knob #2 is a
+# precondition for knob #1.
+MEAN_ON = 4.0  # mean busy dwell (s)
+MEAN_OFF = 10.0  # mean idle dwell (s)  -> duty = ON/(ON+OFF) ~= 29%
 WORKERS = 1  # stress-ng cpu workers per active pod
-LOAD = 40  # % of one CPU each worker consumes while ON
+LOAD = 70  # % of one CPU each worker consumes while ON
 DUTY = MEAN_ON / (MEAN_ON + MEAN_OFF)
 DEVNULL = subprocess.DEVNULL
 METRICS_PORT = 9097
