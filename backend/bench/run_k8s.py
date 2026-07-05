@@ -572,12 +572,25 @@ def run_dynamic(args):
     print(f"=> {replicas} backends, {reps} dynamic rep(s) in {out_dir}")
 
 
+def teardown_mesh():
+    """A leftover sidecar-mode fleet (exp/mesh-* runs) holds the backend cores and
+    leaves reset_backends' rollout Pending until timeout (killed runs 94/95). Scale
+    it away first; tolerant of the deployments not existing."""
+    deps = [f"mesh-{t}-{c}" for t in ("fast", "medium", "slow") for c in ("a", "b")]
+    kubectl("scale", "deploy", *deps, "--replicas=0", check=False)
+    kubectl(
+        "wait", "--for=delete", "pod", "-l", "app=prequal-mesh",
+        "--timeout=180s", check=False, timeout=240,
+    )
+
+
 def run(args, job):
     policy, profile, reps = args.policy, args.profile, args.reps
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = RESULTS / f"{policy}-{profile}-{timestamp}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    teardown_mesh()
     sh("kubectl", "apply", "-f", str(DEPLOY / "namespace.yaml"))
     apply_configmap("responder", "responder.yaml", ENVOY / "responder.yaml")
     apply_configmap("prequal", "prequal.json", ENVOY / "prequal.json")
